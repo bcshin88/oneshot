@@ -1,0 +1,2178 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: 카운트다운 동안 "더 가운데로 갈까, 여기서 멈출까"를 고민하다 셔터 순간 굳는 게 재밌는가? -->
+<!-- Date: 2026-12-14 -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>One Shot</title>
+<meta name="claude:search" content="세로형 모바일 캐주얼 게임. 카운트다운 동안 남의 단체 사진 속으로 걸어 들어가 셔터 순간 모두와 같은 포즈로 굳는다. 경복궁, 졸업식, 한강, 결혼식, 회식 장면이 밝은 일러스트로 그려지고, 결과는 폴라로이드 사진으로 남는다. 포토밤, 얼음땡, 숨은그림 같은 타이밍 게임.">
+<style>
+  @font-face { font-family: 'Noto Sans KR'; src: url('vendor/NotoSansKR-sub.woff2') format('woff2'); font-weight: 100 900; font-display: block; }
+  html, body { margin: 0; height: 100%; background: #2b2420; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
+  body { font-variant-numeric: tabular-nums; }
+  canvas { display: block; margin: 0 auto; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script src="config.js"></script>
+<script src="ads.js"></script>
+<script src="lang.js"></script>
+<script src="cloud.js"></script>
+<script src="share.js"></script>
+<script src="admob.js"></script>
+<script>
+'use strict';
+// 몰래 한 컷: walk into a stranger's group photo during the countdown and freeze, in the same
+// pose as everyone, the instant the shutter fires. Portrait phone layout, 720 x 1280 logical.
+
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+// ---- Language: the game is written in Korean; T() swaps in lang.js's words for other languages
+let LANG = params.get('lang') || (() => { try { return localStorage.getItem('photobomb.lang'); } catch (_) { return null; } })() || ((navigator.language || 'ko').startsWith('ko') ? 'ko' : 'en');
+if (!LANGS.includes(LANG)) LANG = 'ko';
+const LCACHE = new Map(), LPAT = {};
+function T(s) { // Korean text → the player's language (a missing line stays Korean)
+  if (LANG === 'ko' || s == null) return s;
+  s = String(s); const key = LANG + '\u0001' + s; if (LCACHE.has(key)) return LCACHE.get(key);
+  const d = LANG_TEXT[LANG] || {}; let out = s;
+  if (d[s] != null) out = d[s];
+  else if (/[가-힣]/.test(s)) {
+    const pats = LPAT[LANG] || (LPAT[LANG] = Object.keys(d).filter(k => k.includes('{0}')).sort((a, b) => b.length - a.length)
+      .map(k => [new RegExp('^' + k.replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\{(\d)\}/g, '(.+?)') + '$'), d[k]]));
+    const hit = pats.find(([re]) => re.test(s));
+    if (hit) { const m = s.match(hit[0]); out = hit[1].replace(/\{(\d)\}/g, (_, i) => T(m[+i + 1])); }
+    else if (s.includes(' · ')) out = s.split(' · ').map(T).join(' · ');
+  }
+  LCACHE.set(key, out); return out;
+}
+function setLang(l) { LANG = l; LCACHE.clear(); try { localStorage.setItem('photobomb.lang', l); } catch (_) {} document.title = 'One Shot'; document.documentElement.lang = l; }
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.speed is CONFIG.speed.value
+const STEP = 1 / 60;            // simulation step in seconds; motion is per second, never per frame
+const W = 720, H = 1280;        // portrait phone
+const PIXEL = false;
+const FONT = "'Noto Sans KR', 'Malgun Gothic', sans-serif";
+const TITLE = 'One Shot'; // store name: One Shot: 몰래 한 컷 (2026-12-15)
+const CONTROLS = '끌어서 걷기 · 떼면 굳기 · 1–4 포즈 · Space 점프/까치발 · P 일시정지 · M 소리';
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 }; // a check may inject one
+const CHEAP = params.get('render') === 'cheap';
+let seed;
+function rng() { // mulberry32; every gameplay random call reads this, never Math.random
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const events = []; // window.game.events: anything the game wants a run to see
+
+// ---- Screen ---------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+let ctx = canvas.getContext('2d'); // let: the share card borrows the drawing helpers by pointing ctx at its own canvas
+let RATIO = 1;
+function fit() {
+  const k = Math.min(innerWidth / W, innerHeight / H);
+  const s = PIXEL ? Math.max(1, Math.floor(k)) : k;
+  const r = PIXEL ? 1 : s * (devicePixelRatio || 1);
+  RATIO = r;
+  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r);
+  canvas.style.width = Math.round(W * s) + 'px'; canvas.style.height = Math.round(H * s) + 'px';
+  canvas.style.marginTop = Math.max(0, Math.floor((innerHeight - H * s) / 2)) + 'px';
+  ctx.setTransform(r, 0, 0, r, 0, 0); ctx.imageSmoothingEnabled = !PIXEL;
+}
+addEventListener('resize', fit); fit();
+function clear(c) { ctx.fillStyle = c; ctx.fillRect(0, 0, W, H); }
+function fitText(s, size, weight) { // translated text, a little smaller when it runs much longer than the Korean it replaces
+  const t = T(s); if (t === s) return [t, size];
+  ctx.font = `${weight} ${size}px ${FONT}`; const wk = ctx.measureText(s).width, we = ctx.measureText(t).width;
+  return [t, we > wk * 1.2 ? Math.max(size * 0.7, size * wk * 1.2 / we) : size];
+}
+function text(s, x, y, size, c, align = 'center', weight = '500') {
+  const [t, sz] = fitText(s, size, weight);
+  ctx.fillStyle = c; ctx.font = `${weight} ${sz}px ${FONT}`; ctx.textAlign = align;
+  ctx.textBaseline = 'middle'; ctx.fillText(t, x, y);
+}
+function textW(s, size, weight = '500') { const [t, sz] = fitText(s, size, weight); ctx.font = `${weight} ${sz}px ${FONT}`; return ctx.measureText(t).width; }
+
+// ---- Input: keys by position (event.code), OS key repeat ignored ------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code);
+addEventListener('keydown', e => {
+  startAudio();
+  if (!e.repeat) { down.add(e.code); hit.add(e.code); }
+  if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+});
+addEventListener('keyup', e => down.delete(e.code));
+addEventListener('blur', () => { down.clear(); ptr.drag = false; });
+
+// Pointer: taps hit the buttons drawn last frame; a press anywhere else in the scene walks.
+const ptr = { drag: false, x: 0, y: 0, px: 0, py: 0, sx: 0, sy: 0, tap: false }; // trackpad drag: the walk target follows the finger's travel
+let ui = []; // [{x,y,w,h,act}] rebuilt every frame by the scene that draws them
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+canvas.addEventListener('pointerdown', e => {
+  startAudio();
+  if (adWaiting()) return; // an ad is on its way: a second tap must not run the same button again
+  const p = toLogical(e);
+  for (let i = ui.length - 1; i >= 0; i--) {
+    const b = ui[i];
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.act(); return; }
+  }
+  ptr.tap = true;
+  if (scene === 'play' && state.ph && state.ph.phase === 'live' && p.y > 100 && p.y < 1095) {
+    ptr.drag = true; ptr.x = ptr.px = p.x; ptr.y = ptr.py = p.y; ptr.sx = state.ph.player.x; ptr.sy = state.ph.player.y;
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  }
+});
+canvas.addEventListener('pointermove', e => { if (ptr.drag) { const p = toLogical(e); ptr.x = p.x; ptr.y = p.y; } });
+addEventListener('pointerup', () => { ptr.drag = false; });
+addEventListener('pointercancel', () => { ptr.drag = false; });
+const tapped = () => ptr.tap;
+
+// ---- Audio: started on first input, mute on M --------------------------------------------
+let audio = null, muted = false;
+function startAudio() {
+  if (!audio) {
+    const ac = window.GAME_AUDIO || new (window.AudioContext || window.webkitAudioContext)();
+    const out = ac.createGain(); out.gain.value = muted ? 0 : tune.volume;
+    out.connect(ac.destination); audio = { ac, out };
+  }
+  if (audio.ac.state === 'suspended') audio.ac.resume();
+}
+function setMuted(m) {
+  muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume;
+  if (m && window.speechSynthesis) try { speechSynthesis.cancel(); } catch (_) {}
+}
+addEventListener('tune', () => setMuted(muted));
+function tone(freq, dur, type = 'square', vol = 0.3, at = 0) {
+  if (!audio || muted) return;
+  const t = audio.ac.currentTime + at, o = audio.ac.createOscillator(), g = audio.ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.out); o.start(t); o.stop(t + dur);
+}
+function noise(dur, vol, hp = 1200) {
+  if (!audio || muted) return;
+  const ac = audio.ac, n = Math.floor(ac.sampleRate * dur), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 2); // audio texture only, not gameplay
+  const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  f.type = 'highpass'; f.frequency.value = hp; g.gain.value = vol;
+  src.buffer = b; src.connect(f).connect(g).connect(audio.out); src.start();
+}
+function sfxShutter() { noise(0.05, 0.5, 2000); tone(2200, 0.03, 'square', 0.12); noise(0.09, 0.35, 900); }
+function sfxCount() { tone(880, 0.1, 'sine', 0.18); }
+function sfxCue() { tone(1500, 0.05, 'square', 0.1); tone(1500, 0.05, 'square', 0.1, 0.12); }
+function sfxCaught() { tone(220, 0.25, 'sawtooth', 0.18); tone(165, 0.35, 'sawtooth', 0.16, 0.18); }
+function sfxLaugh() { [660, 740, 660, 820].forEach((f, i) => tone(f, 0.09, 'triangle', 0.12, i * 0.11)); }
+function buzz(pattern) { if (muted || SIM || !navigator.vibrate) return; try { navigator.vibrate(pattern); } catch (_) {} }
+const MUSIC = [523, 659, 784, 659, 587, 698, 880, 698, 523, 659, 784, 988, 880, 784, 659, 587]; // a slow music-box loop for the calm screens
+let musT = 0, musI = 0;
+function musicStep(dt) {
+  if (!audio || muted || !['title', 'results', 'book'].includes(scene)) return;
+  if ((musT -= dt) > 0) return;
+  musT = 0.46; const f = MUSIC[musI++ % MUSIC.length];
+  tone(f, 1.5, 'sine', 0.05); if (musI % 4 === 1) tone(f / 2, 2.4, 'triangle', 0.035);
+}
+function sfxPose() { tone(520, 0.06, 'triangle', 0.12); tone(780, 0.08, 'triangle', 0.1, 0.06); }
+function speak(s, pitch = 1.1) { // the photographer's voice: the browser's Korean voice when it has one
+  if (SIM) return;
+  if (muted || !audio || !window.speechSynthesis) return;
+  try {
+    const u = new SpeechSynthesisUtterance(T(s).replace(/[~…—!()]/g, ' '));
+    u.lang = LANG === 'ko' ? 'ko-KR' : 'en-US'; u.rate = 1.35; u.pitch = pitch; u.volume = tune.volume;
+    speechSynthesis.cancel(); speechSynthesis.speak(u);
+  } catch (_) {}
+}
+
+// ---- Drawing helpers ------------------------------------------------------------------
+const OUT = 'rgba(60,40,36,0.75)';
+function rrect(x, y, w, h, r) {
+  const c = ctx; r = Math.min(r, w / 2, h / 2);
+  c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
+}
+function fs(fill, stroke, lw = 1.6) {
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+function circ(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); }
+function ell(x, y, rx, ry, rot = 0) { ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2); }
+function poly(pts) { ctx.beginPath(); ctx.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]); ctx.closePath(); }
+function limb(pts, color, w) { // a thick rounded stroke with an outline under it
+  const c = ctx; c.lineCap = 'round'; c.lineJoin = 'round';
+  c.beginPath(); c.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 2) c.lineTo(pts[i], pts[i + 1]);
+  c.strokeStyle = OUT; c.lineWidth = w + 2.6; c.stroke(); c.strokeStyle = color; c.lineWidth = w; c.stroke();
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const angDiff = (a, b) => ((a - b + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+function easeOutBack(t) { const c1 = 1.5, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
+function bubble(x, y, s, size, opts = {}) { // speech bubble centred on x, bottom at y, tail to (tx,ty); opts.age pops it in
+  if (opts.age != null && opts.age < 0.25) { const k = easeOutBack(clamp(opts.age / 0.2, 0, 1)) * 0.5 + 0.5; ctx.save(); ctx.translate(x, y); ctx.scale(k, k); ctx.translate(-x, -y); const o = Object.assign({}, opts); delete o.age; bubble(x, y, s, size, o); ctx.restore(); return; }
+  const pad = 14, w = textW(s, size, '700') + pad * 2, h = size + 20;
+  let bx = clamp(x - w / 2, 8, W - w - 8); const by = y - h;
+  const c = ctx;
+  if (opts.tx != null) { c.beginPath(); c.moveTo(clamp(opts.tx, bx + 14, bx + w - 14) - 9, by + h - 2); c.lineTo(opts.tx, opts.ty); c.lineTo(clamp(opts.tx, bx + 14, bx + w - 14) + 9, by + h - 2); c.closePath(); fs(opts.bg || '#fff', OUT, 2); }
+  rrect(bx, by, w, h, h / 2); fs(opts.bg || '#fff', OUT, 2.2);
+  if (opts.tx != null) { c.beginPath(); c.moveTo(clamp(opts.tx, bx + 14, bx + w - 14) - 8, by + h - 2.5); c.lineTo(clamp(opts.tx, bx + 14, bx + w - 14) + 8, by + h - 2.5); c.strokeStyle = opts.bg || '#fff'; c.lineWidth = 4; c.stroke(); }
+  text(s, bx + w / 2, by + h / 2 + 1, size, opts.fg || '#2a1e1a', 'center', '700');
+}
+
+// ---- People -----------------------------------------------------------------------------
+const SKINS = ['#f7d5b5', '#efc49f', '#e3ae86', '#f9ddc6', '#d9a07a', '#c98d66'];
+const HAIRC = ['#2a1c16', '#3b2719', '#1d1d24', '#5b3a22', '#7c5535', '#8b8b8b', '#a0522d'];
+const HAIRS = ['short', 'bob', 'long', 'bun', 'curly', 'pony', 'side'];
+function pick(a) { return a[Math.floor(rng() * a.length)]; }
+function person(o) {
+  return Object.assign({ x: 0, y: 0, s: 1, skin: pick(SKINS), hc: pick(HAIRC), hair: pick(HAIRS), top: '#e76f51', topKind: 'tee',
+    bottom: '#3d4f7a', bottomType: 'pants', shoe: '#3a302c', acc: [], pose: 'v', face: pick(['smile', 'grin', 'smile', 'calm', 'closed']),
+    breath: rng() * 6, lift: 0, tip: false }, o);
+}
+const POSES = ['v', 'heart', 'up', 'att'];
+const POSE_NAME = { v: '브이', heart: '하트', up: '만세', att: '차렷' };
+const CALL = { v: '브이 하자!', heart: '하트로 하자!', up: '다 같이 만세!', att: '차렷! 단정하게~' };
+const PLAYER_LOOK = { skin: '#f4cfa8', hc: '#2a1c16', hair: 'short', top: '#ffc928', topKind: 'hoodie', bottom: '#3d5a99', bottomType: 'pants', shoe: '#e8e3da', acc: ['beanie'], face: 'grin' };
+
+function drawPerson(p) {
+  const c = ctx; c.save();
+  c.translate(p.x, p.y);
+  const s = p.s; c.scale(s, s);
+  if (p.alpha != null) c.globalAlpha *= p.alpha;
+  if (!p.seated) { c.fillStyle = 'rgba(40,30,20,0.2)'; ell(0, 0, 21 - Math.min(9, (p.lift || 0) / s / 6), 5); c.fill(); }
+  c.translate(0, -(p.lift || 0) / s - (p.tip ? 7 : 0) + (p.seated ? 34 : 0));
+  const sw = p.walk ? Math.sin(p.walk * 13) : 0;
+  c.translate(0, p.walk ? -Math.abs(sw) * 2 : Math.sin((p.breath || 0) * 2.2) * 0.8);
+  const A = p.acc;
+  // back layer
+  if (A.includes('veil')) { c.beginPath(); c.moveTo(-9, -136); c.quadraticCurveTo(-36, -96, -32, -36); c.lineTo(32, -36); c.quadraticCurveTo(36, -96, 9, -136); c.closePath(); fs('rgba(255,255,255,0.78)', 'rgba(170,170,190,0.9)', 1.2); }
+  if (A.includes('backpack')) { rrect(-23, -102, 46, 42, 9); fs(p.pack || '#4c7a5a', OUT); }
+  if (p.hair === 'long') { rrect(-19, -134, 38, 46, 12); fs(p.hc, OUT); }
+  if (p.hair === 'bob') { rrect(-20, -134, 40, 30, 12); fs(p.hc, OUT); }
+  if (p.hair === 'pony') { ell(17, -112, 6, 15, 0.4); fs(p.hc, OUT); }
+  if (p.topKind === 'hoodie') { ell(0, -101, 19, 8); fs(shade(p.top, -0.12), OUT); }
+  // legs
+  if (!p.seated) {
+    const trousers = ['pants', 'suit', 'shorts', 'gown'].includes(p.bottomType) && p.bottomType !== 'gown';
+    const lc = trousers && p.bottomType !== 'shorts' ? p.bottom : p.skin;
+    const lw = trousers && p.bottomType !== 'shorts' ? 11 : 8;
+    limb([-7, -54, -7 - sw * 4, -6], lc, lw); limb([7, -54, 7 + sw * 4, -6], lc, lw);
+    ell(-8 - sw * 4, -3, 8, 4.2); fs(p.shoe, OUT, 1.4); ell(8 + sw * 4, -3, 8, 4.2); fs(p.shoe, OUT, 1.4);
+  }
+  // lower garment
+  const bt = p.bottomType;
+  if (bt === 'pants' || bt === 'suit') { rrect(-15, -64, 30, 16, 5); fs(p.bottom, OUT); }
+  else if (bt === 'shorts') { poly([-16, -64, 16, -64, 18, -40, 2, -40, 0, -50, -2, -40, -18, -40]); fs(p.bottom, OUT); }
+  else if (bt === 'skirt') { poly([-15, -64, 15, -64, 21, -30, -21, -30]); fs(p.bottom, OUT); }
+  else if (bt === 'longskirt') { poly([-15, -64, 15, -64, 23, -10, -23, -10]); fs(p.bottom, OUT); }
+  else if (bt === 'hanbok') {
+    c.beginPath(); c.moveTo(-13, -88); c.quadraticCurveTo(-34, -40, -31, -4); c.lineTo(31, -4); c.quadraticCurveTo(34, -40, 13, -88); c.closePath(); fs(p.bottom, OUT);
+    c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 2; c.beginPath(); c.moveTo(-8, -70); c.quadraticCurveTo(-16, -40, -14, -8); c.moveTo(8, -70); c.quadraticCurveTo(16, -40, 14, -8); c.stroke();
+  } else if (bt === 'dress') {
+    c.beginPath(); c.moveTo(-12, -84); c.quadraticCurveTo(-40, -36, -40, 0); c.lineTo(40, 0); c.quadraticCurveTo(40, -36, 12, -84); c.closePath(); fs('#fffdf7', OUT);
+    c.fillStyle = 'rgba(200,190,210,0.6)'; for (let i = -3; i <= 3; i++) { circ(i * 11, -4, 2.2); c.fill(); }
+  } else if (bt === 'gown') { rrect(-21, -100, 42, 88, 9); fs(p.top, OUT); }
+  // torso
+  const tk = p.topKind;
+  if (tk === 'hanbok') {
+    rrect(-16, -102, 32, 22, 8); fs(p.top, OUT);
+    poly([-6, -102, 0, -90, 6, -102]); fs('#fff', OUT, 1.2);
+    c.strokeStyle = '#d6336c'; c.lineWidth = 3; c.lineCap = 'round'; c.beginPath(); c.moveTo(3, -88); c.lineTo(-2, -70); c.moveTo(3, -88); c.lineTo(7, -72); c.stroke();
+  } else if (tk === 'dress') {
+    rrect(-14, -100, 28, 22, 8); fs('#fffdf7', OUT);
+  } else if (tk !== 'gown') {
+    rrect(-17, -102, 34, 46, 10); fs(p.top, OUT);
+    if (tk === 'suit') { poly([-7, -102, 7, -102, 0, -80]); fs('#fff', null); c.strokeStyle = shade(p.top, 0.25); c.lineWidth = 1.5; c.beginPath(); c.moveTo(-7, -102); c.lineTo(-3, -74); c.moveTo(7, -102); c.lineTo(3, -74); c.stroke(); }
+    if (tk === 'shirt') { poly([-6, -102, 0, -95, 6, -102]); fs('#fff', OUT, 1); }
+    if (tk === 'hoodie') { rrect(-11, -74, 22, 11, 4); fs(shade(p.top, -0.1), OUT, 1.2); c.strokeStyle = '#fff'; c.lineWidth = 1.5; c.beginPath(); c.moveTo(-4, -100); c.lineTo(-4, -90); c.moveTo(4, -100); c.lineTo(4, -90); c.stroke(); }
+    if (tk === 'stripe') { c.save(); rrect(-17, -102, 34, 46, 10); c.clip(); c.fillStyle = '#fff'; for (let i = 0; i < 4; i++) c.fillRect(-17, -96 + i * 11, 34, 4); c.restore(); rrect(-17, -102, 34, 46, 10); fs(null, OUT); }
+    if (tk === 'cardigan') { c.fillStyle = '#f4f1ea'; c.fillRect(-5, -101, 10, 44); c.strokeStyle = OUT; c.lineWidth = 1; c.beginPath(); c.moveTo(-5, -101); c.lineTo(-5, -57); c.moveTo(5, -101); c.lineTo(5, -57); c.stroke(); }
+    if (tk === 'vest') { rrect(-17, -101, 13, 44, 5); fs('#c2a878', OUT, 1.2); rrect(4, -101, 13, 44, 5); fs('#c2a878', OUT, 1.2); rrect(-14, -82, 8, 8, 2); fs('#ad9264', null); rrect(7, -82, 8, 8, 2); fs('#ad9264', null); }
+  }
+  if (A.includes('tie')) { poly([0, -99, 3.5, -94, 2.5, -72, 0, -68, -2.5, -72, -3.5, -94]); fs(p.tieC || '#c0392b', OUT, 1); }
+  if (A.includes('bowtie')) { poly([-7, -102, 0, -99, 7, -102, 7, -95, 0, -98, -7, -95]); fs('#1b1b1f', null); }
+  if (A.includes('stole')) { c.fillStyle = '#e9b949'; c.fillRect(-12, -100, 6, 60); c.fillRect(6, -100, 6, 60); }
+  if (A.includes('rosette')) { circ(9, -88, 6); fs('#e63946', OUT, 1); poly([6, -84, 3, -72, 8, -76]); fs('#e63946', null); poly([12, -84, 15, -72, 10, -76]); fs('#e63946', null); circ(9, -88, 2.5); fs('#ffd166', null); }
+  // head
+  c.fillStyle = p.skin; c.fillRect(-4.5, -107, 9, 8);
+  circ(-16, -118, 3.6); fs(p.skin, OUT, 1.2); circ(16, -118, 3.6); fs(p.skin, OUT, 1.2);
+  circ(0, -119, 16.5); fs(p.skin, OUT);
+  hairFront(p);
+  face(p);
+  if (A.includes('glasses')) { c.strokeStyle = '#2b2b2b'; c.lineWidth = 1.6; circ(-6.5, -118, 5); c.stroke(); circ(6.5, -118, 5); c.stroke(); c.beginPath(); c.moveTo(-1.5, -118); c.lineTo(1.5, -118); c.stroke(); }
+  if (A.includes('sunglasses')) { rrect(-12, -122, 10, 7, 3); fs('#1f2430', null); rrect(2, -122, 10, 7, 3); fs('#1f2430', null); c.fillStyle = '#1f2430'; c.fillRect(-2, -120, 4, 1.5); }
+  if (A.includes('crown')) { poly([-11, -131, -12, -143, -6, -137, 0, -146, 6, -137, 12, -143, 11, -131]); fs('#f4c542', OUT, 1.2); circ(0, -139, 1.8); fs('#e63946', null); }
+  if (A.includes('partyhat')) { poly([-9, -132, 9, -132, 0, -160]); fs('#5ec2e8', OUT, 1.2); c.strokeStyle = '#ffd166'; c.lineWidth = 2.4; c.beginPath(); c.moveTo(-6, -140); c.lineTo(6, -143); c.moveTo(-3, -150); c.lineTo(3, -152); c.stroke(); circ(0, -161, 3.5); fs('#ff6b9a', OUT, 1); }
+  if (A.includes('mortar')) { rrect(-12, -140, 24, 9, 3); fs('#1b2238', OUT, 1.2); poly([-24, -140, 0, -149, 24, -140, 0, -132]); fs('#232c48', OUT, 1.2); c.strokeStyle = '#e9b949'; c.lineWidth = 1.8; c.beginPath(); c.moveTo(0, -141); c.lineTo(16, -138); c.lineTo(17, -126); c.stroke(); }
+  if (A.includes('cap')) { c.beginPath(); c.arc(0, -124, 17, Math.PI, Math.PI * 2); c.closePath(); fs(p.capC || '#e63946', OUT, 1.2); ell(0, -124, 21, 4); fs(shade(p.capC || '#e63946', -0.15), OUT, 1.2); }
+  if (A.includes('beanie')) {
+    c.beginPath(); c.arc(0, -123, 17.5, Math.PI, Math.PI * 2); c.closePath(); fs(p.beanieC || '#e63946', OUT, 1.3);
+    c.save(); c.beginPath(); c.arc(0, -123, 17.5, Math.PI, Math.PI * 2); c.closePath(); c.clip(); c.fillStyle = '#fff'; c.fillRect(-18, -133, 36, 4); c.fillRect(-18, -141, 36, 3); c.restore();
+    rrect(-18, -126, 36, 6, 3); fs('#f1f1f1', OUT, 1.1); circ(0, -142, 4.5); fs('#fff', OUT, 1.1);
+  }
+  if (A.includes('gat')) { ell(0, -131, 27, 5); fs('rgba(30,30,30,0.85)', OUT, 1.2); rrect(-9, -151, 18, 21, 4); fs('rgba(30,30,30,0.9)', OUT, 1.2); c.strokeStyle = '#222'; c.lineWidth = 1.2; c.beginPath(); c.moveTo(-14, -128); c.lineTo(-10, -100); c.stroke(); }
+  if (A.includes('bucket')) { c.beginPath(); c.arc(0, -124, 16, Math.PI, Math.PI * 2); c.closePath(); fs(p.capC || '#c2b280', OUT, 1.2); ell(0, -123, 24, 6); fs(shade(p.capC || '#c2b280', -0.1), OUT, 1.2); }
+  if (A.includes('headband')) { c.strokeStyle = p.capC || '#ff6b9a'; c.lineWidth = 5; c.beginPath(); c.arc(0, -121, 17, Math.PI * 1.1, Math.PI * 1.9); c.stroke(); }
+  if (A.includes('catears')) { poly([-15, -128, -12, -147, -3, -134]); fs(p.hc, OUT, 1.2); poly([15, -128, 12, -147, 3, -134]); fs(p.hc, OUT, 1.2); poly([-12, -131, -11, -141, -6, -134]); fs('#ff9db5', null); poly([12, -131, 11, -141, 6, -134]); fs('#ff9db5', null); }
+  if (A.includes('flowercrown')) { for (let i = 0; i < 7; i++) { const a = Math.PI * (1.1 + i * 0.8 / 6); circ(Math.cos(a) * 17, -121 + Math.sin(a) * 17, 4); fs(['#ff8fab', '#fff', '#ffd166', '#b5a8ff'][i % 4], OUT, 1); } }
+  if (A.includes('tiara')) { c.strokeStyle = '#d7dde8'; c.lineWidth = 2.5; c.beginPath(); c.arc(0, -125, 13, Math.PI * 1.15, Math.PI * 1.85); c.stroke(); circ(0, -139, 2.5); fs('#bfe3ff', null); }
+  if (A.includes('flowerpin')) { circ(-12, -131, 4); fs('#ff8fab', OUT, 1); }
+  // arms after the head: hands reach over it in 하트 and 만세
+  arms(p);
+  if (A.includes('bouquet')) { const h = handPos(p, -1); flowers(h[0], h[1] - 4); }
+  c.restore();
+}
+function shade(hex, k) { // lighten (k>0) or darken (k<0) a #rrggbb colour
+  const n = parseInt(hex.slice(1), 16); let r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+  const f = v => Math.round(k > 0 ? v + (255 - v) * k : v * (1 + k));
+  return `rgb(${f(r)},${f(g)},${f(b)})`;
+}
+const ARM = {
+  att: s => [s * 21, -78, s * 20, -57],
+  v: s => s > 0 ? [31, -108, 21, -127] : [-21, -78, -20, -57],
+  heart: s => [s * 34, -127, s * 5, -152],
+  up: s => [s * 27, -122, s * 36, -150],
+};
+function handPos(p, side) { const a = ARM[p.pose || 'att'](side); return [a[2], a[3]]; }
+function arms(p) {
+  const sleeve = p.topKind === 'dress' ? p.skin : (p.sleeve || p.top);
+  const wide = p.topKind === 'gown' || p.topKind === 'hanbok' ? 11 : 9;
+  for (const side of [-1, 1]) {
+    const a = ARM[p.pose || 'att'](side);
+    limb([side * 15, -97, a[0], a[1], a[2], a[3]], sleeve, wide);
+    circ(a[2], a[3], 4.8); fs(p.skin, OUT, 1.3);
+  }
+  if (p.pose === 'v') { limb([21, -129, 16, -141], p.skin, 3.2); limb([21, -129, 26, -141], p.skin, 3.2); }
+  if (p.pose === 'heart') { ctx.save(); ctx.translate(0, -146); ctx.scale(0.5, 0.5); heartPath(0, 0, 9); fs('#ff6b9a', null); ctx.restore(); }
+}
+function heartPath(x, y, r) { const c = ctx; c.beginPath(); c.moveTo(x, y + r * 0.9); c.bezierCurveTo(x - r * 1.6, y - r * 0.2, x - r * 0.7, y - r * 1.4, x, y - r * 0.5); c.bezierCurveTo(x + r * 0.7, y - r * 1.4, x + r * 1.6, y - r * 0.2, x, y + r * 0.9); c.closePath(); }
+function flowers(x, y) {
+  const c = ctx; c.strokeStyle = '#3f8f3f'; c.lineWidth = 2; c.beginPath(); c.moveTo(x, y + 4); c.lineTo(x - 3, y + 16); c.moveTo(x, y + 4); c.lineTo(x + 3, y + 16); c.stroke();
+  [['#ff6b9a', -5, -2], ['#fff', 4, -3], ['#ffd166', 0, -8], ['#ff8fab', 6, -9], ['#fff', -6, -10]].forEach(([col, dx, dy]) => { circ(x + dx, y + dy, 4.2); fs(col, OUT, 1); });
+}
+function hairFront(p) {
+  const c = ctx, h = p.hair, col = p.hc;
+  if (p.acc.includes('beanie') || p.acc.includes('cap')) { // only a fringe shows under a hat
+    c.beginPath(); c.moveTo(-15, -118); c.quadraticCurveTo(-6, -125, 4, -120); c.quadraticCurveTo(10, -124, 15, -118); c.lineTo(15, -122); c.lineTo(-15, -122); c.closePath(); fs(col, null); return;
+  }
+  if (h === 'bald') {
+    ell(-15, -119, 4, 7); fs(col, OUT, 1); ell(15, -119, 4, 7); fs(col, OUT, 1);
+    c.strokeStyle = 'rgba(255,255,255,0.6)'; c.lineWidth = 2; c.beginPath(); c.arc(-4, -128, 6, Math.PI * 1.1, Math.PI * 1.5); c.stroke(); return;
+  }
+  if (h === 'curly') { for (let i = 0; i < 7; i++) { const a = Math.PI * (1.02 + i * 0.16); circ(Math.cos(a) * 14, -121 + Math.sin(a) * 14, 6.5); fs(col, OUT, 1); } return; }
+  c.beginPath(); c.moveTo(-17, -114); c.arc(0, -120, 17.5, Math.PI * 1.0, Math.PI * 2.0);
+  if (h === 'side') { c.lineTo(17, -116); c.quadraticCurveTo(4, -130, -10, -122); c.quadraticCurveTo(-15, -119, -17, -114); }
+  else if (h === 'long' || h === 'bob') { c.lineTo(17, -110); c.quadraticCurveTo(12, -128, 0, -129); c.quadraticCurveTo(-12, -128, -17, -110); }
+  else { c.lineTo(17, -115); c.quadraticCurveTo(9, -127, -1, -125); c.quadraticCurveTo(-11, -127, -17, -114); }
+  c.closePath(); fs(col, OUT, 1.3);
+  if (h === 'bun') { circ(0, -140, 7.5); fs(col, OUT, 1.2); }
+}
+function face(p) {
+  const c = ctx, f = p.face, ink = '#2a1e1e';
+  const ex = p.look || 0; // eyes slide sideways when someone looks around
+  if (f === 'closed') { c.strokeStyle = ink; c.lineWidth = 1.8; c.beginPath(); c.arc(-6, -117, 3, Math.PI * 1.1, Math.PI * 1.9); c.moveTo(9, -117); c.arc(6, -117, 3, Math.PI * 1.1, Math.PI * 1.9); c.stroke(); }
+  else { circ(-6 + ex, -118, 2.1); fs(ink, null); circ(6 + ex, -118, 2.1); fs(ink, null); }
+  c.strokeStyle = ink; c.lineWidth = 1.4; c.beginPath();
+  if (f === 'worry') { c.moveTo(-9, -123); c.lineTo(-3, -125); c.moveTo(9, -123); c.lineTo(3, -125); }
+  else { c.moveTo(-9, -124); c.lineTo(-3, -124.5); c.moveTo(9, -124); c.lineTo(3, -124.5); }
+  c.stroke();
+  if (f === 'grin') { c.beginPath(); c.arc(0, -111, 5, 0, Math.PI); c.closePath(); fs('#8a2f2f', null); c.fillStyle = '#fff'; c.fillRect(-3.5, -111, 7, 1.6); }
+  else if (f === 'o' || f === 'worry') { ell(0, -109.5, 2.6, 3.4); fs('#8a2f2f', null); }
+  else { c.lineWidth = 1.6; c.beginPath(); c.arc(0, -113, 4.5, Math.PI * 0.18, Math.PI * 0.82); c.stroke(); }
+  c.fillStyle = 'rgba(255,120,120,0.32)'; circ(-10.5, -112, 3.2); c.fill(); circ(10.5, -112, 3.2); c.fill();
+}
+
+// ---- Places -----------------------------------------------------------------------------
+const SIM = params.has('sim'); // the bot simulation (tools/sim.js): saves nothing, vibrates nothing
+const FRAME_DEF = { x: 90, y: 120, w: 540, h: 720 };
+const FRAME = Object.assign({}, FRAME_DEF); // the photo frame; some places shrink or move it
+const fcx = () => FRAME.x + FRAME.w / 2;
+const scaleAt = y => 0.95 + (y - 560) * 0.0032;
+const ROW8 = [136, 200, 264, 328, 392, 456, 520, 584];
+const PLACES = [
+  { id: 'palace', name: '경복궁 앞', who: '단체 관광', open: '자, 찍습니다~ 다들 모여요!', rule: '누르고 끌어서 들어가세요. 손을 떼면 굳어요.', band: [625, 705], startPose: 'v' },
+  { id: 'grad', name: '졸업식 교문', who: '졸업생 가족', open: '졸업 축하해요~ 모여 볼까요!', rule: '학사모 던질 때 같이 점프! (Space · 점프)', band: [625, 705], startPose: 'v', extra: 'jump' },
+  { id: 'river', name: '한강 피크닉', who: '생일 파티', open: '생일 사진 찍을게요~!', rule: '바람이 불면 자리가 바뀌어요', band: [625, 705], startPose: 'heart', wind: true },
+  { id: 'wedding', name: '결혼식 단체 사진', who: '하객 일동', open: '하객분들 세 줄로 서 주세요~', rule: '뒷줄은 까치발! (Space · 까치발)', band: [582, 715], startPose: 'att', extra: 'tip' },
+  { id: 'bbq', name: '회식 고깃집', who: '영업2팀', open: '승진 축하 한 장 갑니다~', rule: '부장님이 자꾸 둘러봐요', band: [604, 640], startPose: 'up', boss: true, bossName: '부장님', bossLine: '다들 잘 먹고 있나~?', seated: true },
+  { id: 'subway', name: '지하철 인증샷', who: '동아리 MT 가는 길', open: '자, 지하철 인증샷~!', rule: '열차가 흔들려요. 사진이 작아요', band: [632, 690], startPose: 'v', frame: { x: 170, y: 232, w: 380, h: 507 }, shake: true },
+  { id: 'ballpark', name: '야구장 전광판', who: '응원석', open: '전광판 카메라 갑니다~!', rule: '카메라가 옆으로 움직여요. 따라가세요', band: [606, 700], startPose: 'up', frame: { x: 180, y: 252, w: 360, h: 480 }, pan: true },
+  { id: 'studio', name: '가족 사진관', who: '삼대 가족', open: '가족사진 찍겠습니다~', rule: '"더 붙으세요!" 하면 다들 가운데로 모여요', band: [625, 705], startPose: 'att', squeeze: true },
+  // 명소 24곳: 여행을 끝낼 때마다 3곳씩 열려요
+  { id: 'namsan', name: '남산서울타워', who: '커플 동호회', open: '자물쇠 앞에서 한 장~!', rule: '산 위라 바람이 불면 자리가 바뀌어요', startPose: 'heart', wind: true, sky: 'day', crowd: 'friends', protRole: '100일 커플', protLook: { acc: ['flowerpin'], topKind: 'tee', top: '#ff8fab' } },
+  { id: 'haeundae', name: '해운대 해수욕장', who: '대학 동아리', open: '해운대 점프샷 갑니다~', rule: '셋에 다 같이 점프! (Space · 점프)', startPose: 'up', extra: 'jump', sky: 'day', crowd: 'beach', protRole: '동아리 회장', protLook: { acc: ['sunglasses', 'partyhat'] } },
+  { id: 'gwanghwamun', name: '광화문 광장', who: '부산에서 온 관광단', open: '장군님 동상 앞에서 찍어요~', rule: '가이드님이 자꾸 둘러봐요', startPose: 'v', boss: true, bossName: '가이드님', bossLine: '다들 잘 따라오시죠~?', sky: 'day', crowd: 'tour', protRole: '첫 서울 여행객', protLook: { acc: ['cap', 'backpack'], capC: '#ffd166' } },
+  { id: 'bukchon', name: '북촌 한옥마을', who: '한복 대여 친구들', open: '한옥 골목에서 한 장~', rule: '골목이 좁아요. "더 붙으세요!"', startPose: 'v', squeeze: true, sky: 'day', crowd: 'hanbok', protRole: '생일자', protLook: { acc: ['crown'] } },
+  { id: 'gwangan', name: '광안대교 야경', who: '유람선 승객', open: '광안대교 불빛 배경으로~', rule: '유람선이라 흔들려요. 사진이 작아요', startPose: 'heart', shake: true, frame: { x: 170, y: 232, w: 380, h: 507 }, sky: 'night', crowd: 'night', protRole: '프러포즈 주인공', protLook: { acc: ['rosette'], topKind: 'suit', top: '#2b2d42' } },
+  { id: 'cheomseong', name: '경주 첨성대', who: '수학여행 5반', open: '첨성대 앞 세 줄로!', rule: '뒷줄은 까치발! (Space · 까치발)', startPose: 'v', extra: 'tip', band: [582, 715], sky: 'day', crowd: 'student', protRole: '담임 선생님', protLook: { topKind: 'cardigan', top: '#c9a27e', acc: ['glasses'], bottomType: 'longskirt', bottom: '#5c6b73' } },
+  { id: 'myeongdong', name: '명동 거리', who: '쇼핑 관광객', open: '명동 한복판에서 셀카~', rule: '셀카봉이 움직여요. 따라가세요', startPose: 'v', pan: true, frame: { x: 180, y: 252, w: 360, h: 480 }, sky: 'day', crowd: 'tour', protRole: '쇼핑왕', protLook: { acc: ['backpack', 'sunglasses'], pack: '#ff8fab' } },
+  { id: 'jeonju', name: '전주 한옥마을', who: '한복 입은 친구들', open: '기와지붕 배경으로 점프~', rule: '셋에 다 같이 점프! (Space · 점프)', startPose: 'up', extra: 'jump', sky: 'day', crowd: 'hanbok', protRole: '여행 주최자', protLook: { acc: ['flowerpin'] } },
+  { id: 'yeosu', name: '여수 밤바다', who: '바다 여행 친구들', open: '밤바다 배경으로 찍을게요~', rule: '바닷바람이 불면 자리가 바뀌어요', startPose: 'heart', wind: true, sky: 'night', crowd: 'night', protRole: '노래 부른 친구', protLook: { acc: ['cap'], capC: '#ffd166' } },
+  { id: 'namdaemun', name: '숭례문 (남대문)', who: '시장 투어단', open: '남대문 앞에서 찍어요~', rule: '가이드님이 자꾸 둘러봐요', startPose: 'up', boss: true, bossName: '가이드님', bossLine: '시장은 다음 코스예요~', sky: 'day', crowd: 'tour', protRole: '단골 사장님', protLook: { topKind: 'vest', top: '#e9c46a', acc: ['glasses'] } },
+  { id: 'ddp', name: 'DDP', who: '패션쇼 관람객', open: 'DDP 앞에서 점프샷~', rule: '셋에 다 같이 점프! (Space · 점프)', startPose: 'v', extra: 'jump', sky: 'day', lm: 'ddp', crowd: 'friends', protRole: '모델 지망생', protLook: { acc: ['sunglasses'], topKind: 'suit', top: '#1b1b1f' } },
+  { id: 'bulguksa', name: '경주 불국사', who: '효도 관광', open: '청운교 계단 앞에서~', rule: '뒷줄은 까치발! (Space · 까치발)', startPose: 'att', extra: 'tip', band: [582, 715], sky: 'day', crowd: 'family', protRole: '팔순 할아버지', protLook: { topKind: 'hanbok', top: '#f4f1ea', bottomType: 'pants', bottom: '#6a5acd', hair: 'bald', hc: '#bdbdbd', acc: ['glasses'] } },
+  { id: 'lotte', name: '롯데월드타워', who: '회사 야유회', open: '타워 꼭대기까지 나오게~', rule: '"더 붙으세요!" 하면 가운데로 모여요', startPose: 'up', squeeze: true, sky: 'day', crowd: 'office', protRole: '팀장님', protLook: { acc: ['tie', 'rosette'] } },
+  { id: 'suncheon', name: '순천만 갈대밭', who: '사진 동호회', open: '갈대밭 데크에서 한 장~', rule: '갈대 바람이 불면 자리가 바뀌어요', startPose: 'v', wind: true, sky: 'dusk', crowd: 'hiker', protRole: '동호회장', protLook: { acc: ['cap', 'sunglasses'] } },
+  { id: 'gamcheon', name: '감천문화마을', who: '수학여행 3반', open: '계단에 세 줄로 서 주세요~', rule: '뒷줄은 까치발! (Space · 까치발)', startPose: 'heart', extra: 'tip', band: [582, 715], sky: 'day', crowd: 'student', protRole: '반장', protLook: { acc: ['tie', 'glasses'] } },
+  { id: 'dongdaemun', name: '흥인지문 (동대문)', who: '야간 쇼핑 투어', open: '동대문 앞에서 한 장~', rule: '가이드님이 자꾸 둘러봐요', startPose: 'v', boss: true, bossName: '가이드님', bossLine: '쇼핑 시간은 30분이에요~', sky: 'night', crowd: 'night', protRole: '쇼핑 리더', protLook: { acc: ['sunglasses', 'backpack'] } },
+  { id: 'nami', name: '남이섬', who: '드라마 팬클럽', open: '메타세쿼이아 길에서 점프~', rule: '셋에 다 같이 점프! (Space · 점프)', startPose: 'heart', extra: 'jump', sky: 'day', crowd: 'friends', protRole: '팬클럽 회장', protLook: { acc: ['beanie'], beanieC: '#fff' } },
+  { id: 'b63', name: '63빌딩', who: '여의도 직장인', open: '63빌딩 배경으로 찍을게요~', rule: '카메라가 옆으로 움직여요. 따라가세요', startPose: 'up', pan: true, frame: { x: 180, y: 252, w: 360, h: 480 }, sky: 'dusk', crowd: 'office', protRole: '퇴사하는 대리', protLook: { acc: ['rosette', 'tie'] } },
+  { id: 'hahoe', name: '안동 하회마을', who: '종친회', open: '가족 다 모였어요~ 붙으세요!', rule: '"더 붙으세요!" 하면 가운데로 모여요', startPose: 'att', squeeze: true, sky: 'day', crowd: 'family', protRole: '종손', protLook: { topKind: 'hanbok', top: '#f4f1ea', bottomType: 'pants', bottom: '#3f6fd8', acc: ['gat'] } },
+  { id: 'damyang', name: '담양 죽녹원', who: '문화해설 투어', open: '대나무 숲에서 한 장~', rule: '해설사님이 자꾸 둘러봐요', startPose: 'v', boss: true, bossName: '해설사님', bossLine: '대나무는 하루에 1m 자라요~', sky: 'day', crowd: 'tour', protRole: '투어 막내', protLook: { acc: ['cap'], capC: '#2a9d8f' } },
+  { id: 'seoulforest', name: '서울숲', who: '강아지 산책 모임', open: '숲에서 한 장 찍어요~', rule: '나뭇잎 바람이 불면 자리가 바뀌어요', startPose: 'heart', wind: true, sky: 'day', crowd: 'friends', protRole: '오늘의 생일자', protLook: { acc: ['partyhat'] } },
+  { id: 'hwaseong', name: '수원화성', who: '역사 동아리', open: '성곽 앞 세 줄로!', rule: '뒷줄은 까치발! (Space · 까치발)', startPose: 'up', extra: 'tip', band: [582, 715], sky: 'day', crowd: 'student', protRole: '동아리 부장', protLook: { acc: ['glasses', 'backpack'] } },
+  { id: 'cheonggye', name: '청계천', who: '퇴근길 동기들', open: '청계천 징검다리에서~', rule: '징검다리 위라 흔들려요. 사진이 작아요', startPose: 'v', shake: true, frame: { x: 170, y: 232, w: 380, h: 507 }, sky: 'dusk', crowd: 'office', protRole: '입사 동기 막내', protLook: { topKind: 'cardigan', top: '#e9d8a6' } },
+  { id: 'seongsan', name: '성산일출봉', who: '새벽 등산팀', open: '해 뜰 때 점프!', rule: '셋에 다 같이 점프! (Space · 점프)', startPose: 'up', extra: 'jump', sky: 'dawn', crowd: 'hiker', protRole: '첫 등반 성공자', protLook: { acc: ['rosette', 'cap'] } },
+];
+PLACES.forEach(p => { p.band = p.band || [625, 705]; });
+// 시즌 1은 한국 장소만. 시즌 2(해외 여행)는 같은 모양의 장소를 이 목록 뒤에 season: 2로 붙이면 돼요.
+const FIRST_TRIP = [0, 1, 2, 3, 4];
+const placesOpen = () => Math.min(PLACES.length, 5 + 3 * album.tripLevel); // three more places each finished trip
+const unlockedPlaces = () => PLACES.slice(0, placesOpen()).map((_, i) => i);
+const HANBOK_TOP = ['#ffd166', '#8fd3c1', '#f7a8c4', '#b5a8ff', '#fff3b0', '#a8e6cf'];
+const HANBOK_SKIRT = ['#e5484d', '#3f6fd8', '#2fa36b', '#d9508a', '#7b4fd6'];
+const CASUAL = ['#e76f51', '#2a9d8f', '#f4a261', '#457b9d', '#8ab17d', '#e9c46a', '#b56576', '#6d597a'];
+const JEANS = ['#3d5a99', '#2f3e5c', '#5a6f8f', '#c2b280', '#444'];
+function makeMembers(pl, trip, idx, sp = pl.startPose) { // sp: the pose the group starts in
+  const out = [];
+  const prot = rng() < 0.5 ? 3 : 4;
+  const odd = (trip > 0 || idx > 0) ? Math.floor(rng() * 8) : -1; // one person off-beat, never the majority
+  const add = (o, x, y) => { const m = person(o); m.x = m.hx = m.tx = x; m.y = y; m.s = scaleAt(y); if (!o.pose) m.pose = sp; out.push(m); return m; };
+  if (pl.id === 'palace') {
+    ROW8.forEach((x, i) => {
+      if (i === prot) return add({ topKind: 'hanbok', top: '#ff9db5', bottomType: 'hanbok', bottom: '#6a5acd', hair: 'bun', acc: ['crown'], face: 'grin', prot: true, role: '생일자' }, x, 660);
+      if (rng() < 0.5) add({ topKind: 'hanbok', top: pick(HANBOK_TOP), bottomType: 'hanbok', bottom: pick(HANBOK_SKIRT), hair: pick(['bun', 'long', 'bob']), acc: rng() < 0.3 ? ['flowerpin'] : [] }, x, 660);
+      else add({ topKind: pick(['tee', 'stripe']), top: pick(CASUAL), bottom: pick(JEANS), acc: [pick(['cap', 'backpack', 'sunglasses', 'glasses', 'none'])], capC: pick(['#e63946', '#1d3557', '#f1faee']), pack: pick(['#4c7a5a', '#5b5f97', '#b56576']) }, x, 660);
+    });
+  } else if (pl.id === 'grad') {
+    ROW8.forEach((x, i) => {
+      if (i === prot) return add({ topKind: 'gown', top: '#1f2a4a', bottomType: 'gown', bottom: '#1f2a4a', acc: ['mortar', 'stole', 'bouquet'], face: 'grin', prot: true, role: '졸업생' }, x, 660);
+      if (rng() < 0.45) add({ topKind: 'gown', top: pick(['#1f2a4a', '#2a2a2e', '#3b1f4a']), bottomType: 'gown', acc: ['mortar'] }, x, 660);
+      else add({ topKind: pick(['shirt', 'cardigan', 'suit']), top: pick(['#8a9bb0', '#c9a27e', '#5c6b73', '#a26769', '#e0c9a6']), bottom: pick(JEANS), bottomType: pick(['pants', 'longskirt']), acc: rng() < 0.4 ? ['glasses'] : [], hc: pick(['#5b3a22', '#8b8b8b', '#2a1c16']) }, x, 660);
+    });
+  } else if (pl.id === 'river') {
+    ROW8.forEach((x, i) => {
+      if (i === prot) return add({ topKind: 'tee', top: '#ff8fab', bottomType: 'shorts', bottom: '#f1faee', acc: ['partyhat'], face: 'grin', prot: true, role: '생일자' }, x, 660);
+      add({ topKind: pick(['tee', 'stripe', 'tee']), top: pick(CASUAL), bottomType: pick(['shorts', 'pants', 'skirt']), bottom: pick(['#f1faee', '#3d5a99', '#e9c46a', '#264653']), acc: [pick(['sunglasses', 'cap', 'none', 'partyhat', 'none'])], capC: pick(['#264653', '#e76f51', '#fff']) }, x, 660);
+    });
+  } else if (pl.id === 'wedding') {
+    const guest = () => rng() < 0.5
+      ? { topKind: 'suit', top: pick(['#2b2d42', '#3d405b', '#5c677d', '#6b4f3f']), bottom: '#2b2d42', bottomType: 'suit', acc: ['tie'], tieC: pick(['#c0392b', '#2a9d8f', '#e9c46a', '#6d597a']), hair: pick(['short', 'side', 'bald']) }
+      : { topKind: 'tee', top: pick(['#f4acb7', '#a8dadc', '#e9c46a', '#cdb4db', '#b7e4c7']), bottomType: 'longskirt', bottom: pick(['#f4acb7', '#a8dadc', '#cdb4db', '#ffe5d9']), hair: pick(['long', 'bun', 'bob']) };
+    [168, 264, 360, 456, 552].forEach(x => { const m = add(guest(), x, 596); m.tip = true; });
+    [120, 216, 312, 408, 504, 600].forEach(x => add(guest(), x, 638));
+    add(guest(), 200, 690);
+    add({ topKind: 'suit', top: '#1b1b1f', bottom: '#1b1b1f', bottomType: 'suit', acc: ['bowtie'], hair: 'side', hc: '#1d1d24', face: 'grin', role: '신랑' }, 300, 690);
+    add({ topKind: 'dress', top: '#fffdf7', bottomType: 'dress', hair: 'bun', hc: '#3b2719', acc: ['veil', 'tiara', 'bouquet'], face: 'closed', prot: true, role: '신부' }, 380, 692);
+    add(guest(), 520, 690);
+  } else if (pl.id === 'bbq') {
+    const xs = [150, 222, 294, 366, 438, 510, 582];
+    const protX = rng() < 0.5 ? 294 : 438;
+    xs.forEach(x => {
+      if (x === 366) return add({ topKind: 'shirt', top: '#f1f1f1', bottom: '#2b2d42', hair: 'bald', hc: '#4a4a4a', acc: ['glasses', 'tie'], tieC: '#9b2226', face: 'calm', boss: true, role: '부장님', seated: true }, x, 652);
+      if (x === protX) return add({ topKind: 'shirt', top: '#cfe1f3', bottom: '#2b2d42', acc: ['tie', 'rosette'], tieC: '#1d3557', face: 'grin', prot: true, role: '승진한 과장', seated: true, hair: 'side' }, x, 652);
+      add({ topKind: pick(['shirt', 'cardigan', 'shirt']), top: pick(['#f1f1f1', '#cfe1f3', '#e9d8a6', '#b8c0ff', '#c9ada7']), acc: rng() < 0.5 ? ['tie'] : [pick(['glasses', 'none'])], tieC: pick(['#264653', '#6d597a', '#9b2226']), seated: true }, x, 652);
+    });
+  } else if (pl.id === 'subway') {
+    const xs = [262, 322, 382, 442, 502], pi = rng() < 0.5 ? 1 : 3;
+    xs.forEach((x, i) => {
+      if (i === pi) return add({ topKind: 'hoodie', top: '#7b4fd6', bottom: '#2f3e5c', acc: ['cap', 'backpack'], capC: '#ffd166', pack: '#e76f51', face: 'grin', prot: true, role: 'MT 회장' }, x, 660);
+      add({ topKind: pick(['hoodie', 'tee', 'stripe']), top: pick(CASUAL), bottom: pick(JEANS), acc: [pick(['backpack', 'glasses', 'none', 'cap'])], capC: pick(['#264653', '#fff', '#e63946']), pack: pick(['#4c7a5a', '#5b5f97', '#b56576']) }, x, 660);
+    });
+  } else if (pl.id === 'ballpark') {
+    const fan = () => ({ topKind: pick(['tee', 'stripe']), top: pick(['#1d4ed8', '#1d4ed8', '#e63946', '#f4f1ea']), bottom: pick(JEANS), acc: [pick(['cap', 'cap', 'none', 'sunglasses'])], capC: pick(['#1d4ed8', '#e63946']) });
+    [80, 170, 260, 350, 440, 530, 620].forEach(x => add(fan(), x, 614));
+    const pf = rng() < 0.5 ? 305 : 395;
+    [125, 215, 305, 395, 485, 575].forEach(x => x === pf
+      ? add({ topKind: 'tee', top: '#1d4ed8', bottom: '#f1faee', bottomType: 'shorts', acc: ['partyhat'], face: 'grin', prot: true, role: '생일 맞은 팬' }, x, 684)
+      : add(fan(), x, 684));
+  } else if (pl.id === 'studio') {
+    ROW8.forEach((x, i) => {
+      if (i === prot) return add({ topKind: 'hanbok', top: '#f7e1a8', bottomType: 'hanbok', bottom: '#b23a48', hair: 'curly', hc: '#bdbdbd', acc: ['crown', 'glasses'], face: 'closed', prot: true, role: '칠순 할머니' }, x, 660);
+      add(rng() < 0.5
+        ? { topKind: pick(['suit', 'shirt']), top: pick(['#3d405b', '#5c677d', '#f1f1f1']), bottom: '#2b2d42', bottomType: 'suit', acc: ['tie'], tieC: pick(['#b23a48', '#264653']) }
+        : { topKind: pick(['tee', 'cardigan']), top: pick(['#f4acb7', '#f7e1a8', '#a8dadc', '#fff']), bottomType: pick(['longskirt', 'skirt']), bottom: pick(['#b23a48', '#3d405b', '#cdb4db']), hair: pick(['long', 'bob', 'bun']) }, x, 660);
+    });
+  } else genericCrowd(pl, add, prot);
+  out.forEach((m, i) => { if (i === odd && !m.prot && !m.boss && pl.extra !== 'jump') m.pose = POSES[(POSES.indexOf(sp) + 1 + Math.floor(rng() * 3)) % 4]; });
+  return out;
+}
+
+// Crowds for the landmark places: one look maker per kind of group
+const CROWDS = {
+  tour: () => ({ topKind: pick(['tee', 'stripe', 'hoodie']), top: pick(CASUAL), bottom: pick(JEANS), acc: [pick(['cap', 'backpack', 'sunglasses', 'glasses', 'none'])], capC: pick(['#e63946', '#1d3557', '#f1faee', '#ffd166']), pack: pick(['#4c7a5a', '#5b5f97', '#b56576']) }),
+  friends: () => ({ topKind: pick(['tee', 'hoodie', 'cardigan', 'stripe']), top: pick(CASUAL), bottomType: pick(['pants', 'skirt', 'pants']), bottom: pick(['#3d5a99', '#2f3e5c', '#e9c46a', '#264653', '#c2b280']), hair: pick(['short', 'bob', 'long', 'pony', 'side', 'curly']), acc: [pick(['glasses', 'none', 'none', 'sunglasses'])] }),
+  hanbok: () => rng() < 0.7
+    ? { topKind: 'hanbok', top: pick(HANBOK_TOP), bottomType: 'hanbok', bottom: pick(HANBOK_SKIRT), hair: pick(['bun', 'long', 'bob']), acc: rng() < 0.4 ? ['flowerpin'] : [] }
+    : { topKind: 'hanbok', top: pick(['#f4f1ea', '#cfe1f3', '#e9d8a6']), bottomType: 'pants', bottom: pick(['#3f6fd8', '#2b2d42', '#6a5acd']), hair: 'short', acc: rng() < 0.3 ? ['gat'] : [] },
+  student: () => ({ topKind: pick(['shirt', 'vest']), top: pick(['#f4f6fa', '#f4f6fa', '#2b3a5c']), bottomType: pick(['pants', 'skirt']), bottom: '#2b3a5c', acc: rng() < 0.5 ? ['tie'] : ['backpack'], tieC: '#9b2226', pack: pick(['#4c7a5a', '#5b5f97', '#e76f51']), hair: pick(['short', 'bob', 'pony', 'side']) }),
+  beach: () => ({ topKind: pick(['tee', 'stripe']), top: pick(['#5ec2e8', '#ffd166', '#ff8fab', '#8ab17d', '#fff']), bottomType: 'shorts', bottom: pick(['#264653', '#e76f51', '#3d5a99']), acc: [pick(['sunglasses', 'cap', 'none'])], capC: pick(['#fff', '#e63946']) }),
+  night: () => ({ topKind: pick(['hoodie', 'cardigan', 'tee']), top: pick(['#3d405b', '#6d597a', '#264653', '#b56576', '#e9c46a']), bottom: pick(JEANS), hair: pick(['short', 'long', 'bob', 'side']), acc: [pick(['none', 'glasses', 'cap'])], capC: '#2b2d42' }),
+  office: () => ({ topKind: pick(['shirt', 'suit']), top: pick(['#f1f1f1', '#cfe1f3', '#3d405b']), bottom: '#2b2d42', bottomType: pick(['suit', 'pants']), acc: ['tie'], tieC: pick(['#264653', '#9b2226', '#6d597a']), hair: pick(['short', 'side', 'bob']) }),
+  hiker: () => ({ topKind: pick(['vest', 'hoodie']), top: pick(['#e76f51', '#2a9d8f', '#e9c46a', '#457b9d']), bottom: pick(['#2f3e5c', '#5c6b73']), acc: [pick(['cap', 'backpack', 'sunglasses'])], capC: pick(['#264653', '#e63946']), pack: '#4c7a5a' }),
+  family: () => rng() < 0.5
+    ? { topKind: pick(['cardigan', 'shirt']), top: pick(['#c9a27e', '#e0c9a6', '#cfe1f3']), bottomType: pick(['pants', 'longskirt']), bottom: pick(['#5c6b73', '#3d405b']), hair: pick(['curly', 'short', 'bob']), hc: pick(['#8b8b8b', '#2a1c16', '#bdbdbd']), acc: rng() < 0.5 ? ['glasses'] : [] }
+    : CROWDS.friends(),
+};
+function genericCrowd(pl, add, prot) {
+  const look = CROWDS[pl.crowd || 'tour'];
+  const P = Object.assign({ face: 'grin' }, look(), pl.protLook || {}, { prot: true, role: pl.protRole || '주인공' });
+  if (pl.extra === 'tip') { // three rows on steps: the back row needs 까치발
+    [168, 264, 360, 456, 552].forEach(x => { const m = add(look(), x, 596); m.tip = true; });
+    [120, 216, 312, 408, 504, 600].forEach(x => add(look(), x, 638));
+    const pi = rng() < 0.5 ? 1 : 2; [200, 300, 420, 520].forEach((x, i) => add(i === pi ? P : look(), x, 690));
+    return;
+  }
+  const bossAt = pl.boss ? (prot === 3 ? 5 : 2) : -1;
+  ROW8.forEach((x, i) => {
+    if (i === prot) return add(P, x, 660);
+    if (i === bossAt) return add({ topKind: 'vest', top: '#ffd166', bottom: '#2f3e5c', acc: ['cap'], capC: '#e63946', face: 'calm', boss: true, role: pl.bossName, hair: 'short' }, x, 660);
+    add(look(), x, 660);
+  });
+}
+
+// ---- Backgrounds --------------------------------------------------------------------------
+function sky(top, bot, y0 = 100, y1 = 600) { const g = ctx.createLinearGradient(0, y0, 0, y1); g.addColorStop(0, top); g.addColorStop(1, bot); ctx.fillStyle = g; ctx.fillRect(0, y0, W, y1 - y0); }
+function cloud(x, y, k) { ctx.fillStyle = 'rgba(255,255,255,0.92)'; [[0, 0, 34], [30, -12, 28], [58, 2, 26], [-28, 6, 22]].forEach(([dx, dy, r]) => { circ(x + dx * k, y + dy * k, r * k); ctx.fill(); }); }
+function pine(x, y, k) {
+  ctx.fillStyle = '#6b4a32'; ctx.fillRect(x - 5 * k, y - 60 * k, 10 * k, 60 * k);
+  [['#2f6b4f', -60, 46], ['#3a7d5c', -86, 38], ['#468f69', -108, 28]].forEach(([c, dy, r]) => { ell(x, y + dy * k, r * k, 16 * k); fs(c, 'rgba(30,50,40,0.5)', 1.5); });
+}
+function drawBG(pl, t) {
+  if (pl.sky) { drawLandmarkBG(pl, t); return; }
+  const c = ctx;
+  if (pl.id === 'palace') {
+    sky('#7cc6f2', '#dcf1ff'); cloud(150, 190, 1); cloud(560, 165, 0.8);
+    c.beginPath(); c.moveTo(0, 430); c.quadraticCurveTo(130, 290, 270, 350); c.quadraticCurveTo(390, 250, 520, 330); c.quadraticCurveTo(640, 280, 720, 360); c.lineTo(720, 600); c.lineTo(0, 600); c.closePath(); fs('#8fb39a', null);
+    c.beginPath(); c.moveTo(0, 470); c.quadraticCurveTo(200, 400, 380, 440); c.quadraticCurveTo(560, 400, 720, 450); c.lineTo(720, 600); c.lineTo(0, 600); c.closePath(); fs('#a7c6ab', null);
+    c.beginPath(); c.moveTo(150, 300); c.quadraticCurveTo(190, 292, 215, 270); c.lineTo(505, 270); c.quadraticCurveTo(530, 292, 570, 300); c.lineTo(545, 306); c.lineTo(175, 306); c.closePath(); fs('#3a3f4b', OUT);
+    c.fillStyle = '#b3382f'; for (let i = 0; i < 6; i++) c.fillRect(205 + i * 62, 306, 10, 44);
+    c.fillStyle = '#2e8b7f'; c.fillRect(185, 304, 350, 8);
+    c.fillStyle = '#6b4a32'; c.fillRect(190, 312, 340, 38); c.fillStyle = '#b3382f'; for (let i = 0; i < 6; i++) c.fillRect(205 + i * 62, 312, 10, 38);
+    c.beginPath(); c.moveTo(30, 372); c.quadraticCurveTo(80, 362, 108, 336); c.lineTo(612, 336); c.quadraticCurveTo(640, 362, 690, 372); c.lineTo(660, 380); c.lineTo(60, 380); c.closePath(); fs('#3a3f4b', OUT);
+    c.strokeStyle = 'rgba(255,255,255,0.12)'; c.lineWidth = 2; for (let x = 120; x < 610; x += 14) { c.beginPath(); c.moveTo(x, 338); c.lineTo(x - 2, 378); c.stroke(); }
+    c.fillStyle = '#2e8b7f'; c.fillRect(90, 380, 540, 14);
+    c.fillStyle = '#e9c46a'; for (let x = 100; x < 625; x += 22) { circ(x, 387, 3); c.fill(); }
+    c.fillStyle = '#7a4b2a'; c.fillRect(100, 394, 520, 80);
+    c.strokeStyle = 'rgba(255,220,180,0.35)'; c.lineWidth = 1.5; for (let x = 108; x < 616; x += 12) { c.beginPath(); c.moveTo(x, 400); c.lineTo(x, 470); c.stroke(); }
+    c.fillStyle = '#b3382f'; for (let i = 0; i < 8; i++) c.fillRect(104 + i * 72, 394, 13, 80);
+    c.fillStyle = '#d8cdb8'; c.fillRect(60, 474, 600, 86); c.strokeStyle = 'rgba(120,100,80,0.35)'; for (let y = 488; y < 560; y += 14) { c.beginPath(); c.moveTo(60, y); c.lineTo(660, y); c.stroke(); }
+    c.fillStyle = '#c8bca4'; c.fillRect(300, 474, 120, 86);
+    pine(40, 560, 1.1); pine(686, 560, 1.2);
+    c.fillStyle = '#eadfc8'; c.fillRect(0, 560, W, 540);
+    c.strokeStyle = 'rgba(150,130,100,0.28)'; c.lineWidth = 1.5;
+    for (let y = 580, k = 0; y < 1100; k++, y += 18 + k * 6) { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+    for (let i = -6; i <= 6; i++) { c.beginPath(); c.moveTo(360 + i * 60, 560); c.lineTo(360 + i * 190, 1100); c.stroke(); }
+  } else if (pl.id === 'grad') {
+    sky('#8ecdf5', '#e6f5ff'); cloud(560, 170, 0.9);
+    c.fillStyle = '#c76a46'; c.fillRect(70, 230, 580, 340); c.fillStyle = '#a95436'; c.fillRect(60, 220, 600, 16);
+    c.strokeStyle = 'rgba(90,40,20,0.25)'; c.lineWidth = 1; for (let y = 244; y < 570; y += 12) { c.beginPath(); c.moveTo(70, y); c.lineTo(650, y); c.stroke(); }
+    for (let r = 0; r < 3; r++) for (let i = 0; i < 6; i++) { const x = 98 + i * 92, y = 260 + r * 92; if (r === 0 && (i === 2 || i === 3)) continue; rrect(x, y, 60, 62, 3); fs('#bfe3f7', '#f4f1ea', 4); c.strokeStyle = '#f4f1ea'; c.lineWidth = 3; c.beginPath(); c.moveTo(x + 30, y); c.lineTo(x + 30, y + 62); c.stroke(); }
+    circ(360, 248, 22); fs('#fff', OUT, 2); c.strokeStyle = '#333'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(360, 248); c.lineTo(360, 234); c.moveTo(360, 248); c.lineTo(370, 252); c.stroke();
+    rrect(150, 290, 420, 54, 6); fs('#fffaf0', '#c0392b', 4);
+    text('졸업을 축하합니다', 360, 318, 30, '#c0392b', 'center', '900');
+    [80, 640].forEach(x => { rrect(x - 26, 380, 52, 200, 4); fs('#bdb5a8', OUT, 2); rrect(x - 32, 370, 64, 18, 3); fs('#a59d90', OUT, 2); });
+    [['#ff6b9a', 60, 330], ['#ffd166', 96, 318], ['#5ec2e8', 624, 322], ['#b5a8ff', 660, 334]].forEach(([col, x, y]) => { c.strokeStyle = '#777'; c.lineWidth = 1.2; c.beginPath(); c.moveTo(x, y + 26); c.lineTo(x > 360 ? 640 : 80, 372); c.stroke(); ell(x, y, 20, 25); fs(col, OUT, 1.5); });
+    c.fillStyle = '#cfcac2'; c.fillRect(0, 570, W, 530);
+    c.fillStyle = '#e2ddd5'; c.beginPath(); c.moveTo(250, 570); c.lineTo(470, 570); c.lineTo(620, 1100); c.lineTo(100, 1100); c.closePath(); c.fill();
+    c.strokeStyle = 'rgba(255,255,255,0.6)'; c.lineWidth = 3; c.setLineDash([24, 18]); c.beginPath(); c.moveTo(360, 580); c.lineTo(360, 1100); c.stroke(); c.setLineDash([]);
+  } else if (pl.id === 'river') {
+    sky('#69c0f5', '#e8f7ff', 100, 470); cloud(170, 170, 0.9); cloud(520, 210, 0.7);
+    const kx = 590 + Math.sin(t * 1.3) * 10, ky = 190 + Math.cos(t * 1.1) * 8;
+    poly([kx, ky - 26, kx + 18, ky, kx, ky + 26, kx - 18, ky]); fs('#ffd166', OUT, 1.5); c.strokeStyle = '#e63946'; c.lineWidth = 2; c.beginPath(); c.moveTo(kx, ky + 26); c.quadraticCurveTo(kx - 20, ky + 60, kx - 10, ky + 90); c.stroke();
+    const bld = [[60, 360], [100, 330], [150, 370], [190, 310], [250, 350], [300, 330], [350, 375], [420, 320], [470, 355], [520, 340], [610, 365], [660, 335]];
+    bld.forEach(([x, y], i) => { c.fillStyle = i % 2 ? '#9fb3cc' : '#b4c4d8'; c.fillRect(x - 24, y, 48, 440 - y); c.fillStyle = 'rgba(255,255,255,0.45)'; for (let wy = y + 10; wy < 430; wy += 16) c.fillRect(x - 16, wy, 32, 5); });
+    ell(560, 330, 70, 30); fs('#7fb08a', null);
+    c.fillStyle = '#cfd6e0'; c.fillRect(557, 200, 6, 120); rrect(546, 232, 28, 16, 6); fs('#e9edf2', OUT, 1.5); c.fillRect(554, 248, 12, 70);
+    c.fillStyle = '#7d8796'; c.fillRect(0, 420, W, 12);
+    c.strokeStyle = '#7d8796'; c.lineWidth = 6; for (let x = -20; x < W; x += 120) { c.beginPath(); c.arc(x + 60, 470, 60, Math.PI, Math.PI * 2); c.stroke(); }
+    const g = c.createLinearGradient(0, 432, 0, 560); g.addColorStop(0, '#78bde3'); g.addColorStop(1, '#4b92c4'); c.fillStyle = g; c.fillRect(0, 432, W, 128);
+    c.strokeStyle = 'rgba(255,255,255,0.55)'; c.lineWidth = 2.5; for (let i = 0; i < 12; i++) { const x = (i * 97 + t * 18) % 760 - 20, y = 450 + (i * 37) % 100; c.beginPath(); c.moveTo(x, y); c.lineTo(x + 26, y); c.stroke(); }
+    c.fillStyle = '#93d46e'; c.fillRect(0, 560, W, 540);
+    c.strokeStyle = 'rgba(60,120,40,0.35)'; c.lineWidth = 2; for (let i = 0; i < 60; i++) { const x = (i * 53) % 720, y = 580 + (i * 89) % 500; c.beginPath(); c.moveTo(x, y); c.lineTo(x + 3, y - 9); c.moveTo(x + 6, y); c.lineTo(x + 6, y - 7); c.stroke(); }
+    checkerMat(110, 575, 500, 70, '#e63946', '#fff');
+  } else if (pl.id === 'wedding') {
+    c.fillStyle = '#f7efe6'; c.fillRect(0, 100, W, 540);
+    c.fillStyle = '#ecdcc9'; for (let x = 30; x < W; x += 140) c.fillRect(x, 100, 26, 540);
+    [[200, 150], [520, 150]].forEach(([x, y]) => { c.strokeStyle = '#c9a227'; c.lineWidth = 2; c.beginPath(); c.moveTo(x, 100); c.lineTo(x, y); c.stroke(); ell(x, y + 10, 60, 14); fs(null, '#c9a227', 3); for (let i = -2; i <= 2; i++) { circ(x + i * 26, y + 24, 6); fs('#fff6c9', '#c9a227', 1.5); } });
+    for (let i = 0; i <= 26; i++) { const a = Math.PI + (i / 26) * Math.PI, x = 360 + Math.cos(a) * 250, y = 600 + Math.sin(a) * 300; circ(x, y, 17); fs(['#f4a3b5', '#fff', '#ffd6a5', '#f8c8d8'][i % 4], 'rgba(160,110,120,0.5)', 1.5); ell(x + 14, y + 8, 9, 5, 0.6); fs('#9cc49a', null); }
+    c.fillStyle = '#f3d9de'; c.beginPath(); c.moveTo(0, 100); c.quadraticCurveTo(70, 350, 30, 640); c.lineTo(0, 640); c.closePath(); c.fill(); c.beginPath(); c.moveTo(W, 100); c.quadraticCurveTo(650, 350, 690, 640); c.lineTo(W, 640); c.closePath(); c.fill();
+    c.fillStyle = '#b7aeb5'; c.fillRect(60, 560, 600, 40); c.fillStyle = '#a69ca4'; c.fillRect(60, 600, 600, 40);
+    c.fillStyle = '#d9c6b2'; c.fillRect(0, 640, W, 460);
+    c.fillStyle = '#b8324a'; c.beginPath(); c.moveTo(300, 640); c.lineTo(420, 640); c.lineTo(520, 1100); c.lineTo(200, 1100); c.closePath(); c.fill();
+    c.fillStyle = 'rgba(255,255,255,0.7)'; for (let i = 0; i < 14; i++) { circ(230 + (i * 71) % 260, 720 + (i * 53) % 340, 3); c.fill(); }
+  } else if (pl.id === 'bbq') {
+    c.fillStyle = '#e9d3a8'; c.fillRect(0, 100, W, 230);
+    c.fillStyle = '#9b6a43'; c.fillRect(0, 330, W, 330);
+    c.strokeStyle = 'rgba(60,30,10,0.3)'; c.lineWidth = 2; for (let x = 0; x < W; x += 40) { c.beginPath(); c.moveTo(x, 330); c.lineTo(x, 660); c.stroke(); }
+    const menu = [['삼겹살', '14,000'], ['목살', '15,000'], ['소주', '5,000'], ['맥주', '5,000']];
+    menu.forEach(([a, b], i) => { const x = 40 + i * 166; rrect(x, 140, 148, 96, 6); fs('#2f4f3f', '#6b4a32', 6); text(a, x + 74, 170, 26, '#fffbe8', 'center', '700'); text(b, x + 74, 208, 20, '#ffd166', 'center', '700'); });
+    [[90, 280], [630, 280]].forEach(([x, y]) => { c.strokeStyle = '#333'; c.lineWidth = 1.5; c.beginPath(); c.moveTo(x, 240); c.lineTo(x, y - 22); c.stroke(); ell(x, y, 20, 26); fs('#e63946', OUT, 1.5); c.fillStyle = '#ffd166'; c.fillRect(x - 20, y - 2, 40, 4); });
+    [220, 360, 500].forEach(x => { c.fillStyle = '#c9ced6'; c.fillRect(x - 12, 100, 24, 330); c.strokeStyle = 'rgba(0,0,0,0.15)'; c.lineWidth = 1; for (let y = 120; y < 430; y += 20) { c.beginPath(); c.moveTo(x - 12, y); c.lineTo(x + 12, y); c.stroke(); } poly([x - 12, 430, x + 12, 430, x + 44, 470, x - 44, 470]); fs('#b5bcc6', OUT, 1.5); });
+    c.fillStyle = '#7a5a40'; c.fillRect(0, 660, W, 440);
+    c.strokeStyle = 'rgba(0,0,0,0.12)'; for (let y = 690; y < 1100; y += 40) { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+  } else if (pl.id === 'subway') {
+    c.fillStyle = '#dfe4ea'; c.fillRect(0, 100, W, 570);
+    rrect(70, 118, 580, 56, 10); fs('#fff', '#9aa5b1', 2);
+    c.strokeStyle = '#33a23d'; c.lineWidth = 6; c.beginPath(); c.moveTo(250, 146); c.lineTo(630, 146); c.stroke();
+    for (let i = 0; i < 6; i++) { circ(270 + i * 70, 146, 8); fs(i === 2 ? '#ffd166' : '#fff', '#33a23d', 3); }
+    text('2호선', 140, 146, 24, '#33a23d', 'center', '900');
+    for (let i = 0; i < 3; i++) {
+      const x = 46 + i * 220; rrect(x, 200, 188, 170, 18); fs('#1b2330', '#aab4c0', 7);
+      c.save(); rrect(x, 200, 188, 170, 18); c.clip();
+      for (let k = 0; k < 5; k++) { const lx = x + ((k * 113 + t * 700) % 320) - 60; c.fillStyle = 'rgba(255,214,140,0.75)'; c.fillRect(lx, 228 + k * 28, 70, 5); }
+      c.restore();
+    }
+    c.strokeStyle = '#c9a227'; c.lineWidth = 9; c.lineCap = 'round'; [[120, 180, 640], [600, 180, 640]].forEach(([x, a, b]) => { c.beginPath(); c.moveTo(x, a); c.lineTo(x, b); c.stroke(); });
+    c.strokeStyle = '#aab4c0'; c.lineWidth = 5; c.beginPath(); c.moveTo(0, 186); c.lineTo(W, 186); c.stroke();
+    for (let x = 60; x < W; x += 70) { const sw = Math.sin(t * 2 + x) * 3; c.strokeStyle = '#8a96a8'; c.lineWidth = 2; c.beginPath(); c.moveTo(x, 186); c.lineTo(x + sw, 222); c.stroke(); circ(x + sw, 230, 9); fs(null, '#e9edf2', 4); }
+    rrect(30, 520, 660, 46, 12); fs('#3f7f63', OUT, 2); rrect(30, 566, 660, 30, 8); fs('#346b53', OUT, 2);
+    c.fillStyle = '#b9b3a8'; c.fillRect(0, 670, W, 430);
+    c.fillStyle = 'rgba(255,255,255,0.18)'; for (let y = 700; y < 1100; y += 46) c.fillRect(0, y, W, 6);
+  } else if (pl.id === 'ballpark') {
+    sky('#0d1b3d', '#2b4682', 100, 430);
+    [80, 640].forEach(x => { c.fillStyle = '#4a5568'; c.fillRect(x - 5, 150, 10, 260); rrect(x - 44, 118, 88, 48, 6); fs('#2d3748', OUT, 2); for (let i = 0; i < 4; i++) for (let j = 0; j < 2; j++) { circ(x - 30 + i * 20, 132 + j * 20, 7); fs('#fffbe0', null); } c.fillStyle = 'rgba(255,250,210,0.12)'; circ(x, 142, 90); c.fill(); });
+    rrect(190, 140, 340, 130, 10); fs('#111418', '#4a5568', 6);
+    text('홈 3 : 2 원정', 360, 188, 32, '#ffd166', 'center', '900'); text('7회 말 · 2아웃', 360, 236, 22, '#9ae6b4', 'center', '700');
+    c.fillStyle = '#2e8b57'; c.fillRect(0, 380, W, 70); c.fillStyle = '#c08552'; c.beginPath(); c.ellipse(360, 452, 300, 40, 0, Math.PI, Math.PI * 2); c.fill();
+    for (let r = 0; r < 7; r++) { const y = 452 + r * 40; c.fillStyle = r % 2 ? '#2b59c3' : '#244ca8'; c.fillRect(0, y, W, 40); c.fillStyle = 'rgba(0,0,0,0.25)'; for (let x = (r % 2) * 20; x < W; x += 40) c.fillRect(x + 4, y + 8, 30, 6); }
+    c.fillStyle = '#5b6170'; c.fillRect(0, 730, W, 370); c.fillStyle = '#c9ced6'; c.fillRect(0, 724, W, 8);
+  } else if (pl.id === 'studio') {
+    const g = c.createRadialGradient(360, 420, 40, 360, 420, 420); g.addColorStop(0, '#c7d6e3'); g.addColorStop(1, '#7f97ad'); c.fillStyle = g; c.fillRect(0, 100, W, 560);
+    c.fillStyle = 'rgba(255,255,255,0.07)'; for (let i = 0; i < 26; i++) { circ((i * 137) % 720, 140 + (i * 211) % 480, 24 + (i % 5) * 8); c.fill(); }
+    c.fillStyle = '#3a3f4b'; c.fillRect(40, 104, 640, 14);
+    [[56, 1], [664, -1]].forEach(([x, d]) => { c.strokeStyle = '#2d2d2d'; c.lineWidth = 4; c.beginPath(); c.moveTo(x, 330); c.lineTo(x, 640); c.moveTo(x, 640); c.lineTo(x - 26, 670); c.moveTo(x, 640); c.lineTo(x + 26, 670); c.stroke(); c.save(); c.translate(x, 300); c.rotate(d * 0.25); rrect(-52, -70, 104, 120, 6); fs('#fdfcf7', '#2d2d2d', 4); c.restore(); });
+    c.fillStyle = '#c9a57a'; c.fillRect(0, 660, W, 440); c.strokeStyle = 'rgba(90,60,30,0.2)'; c.lineWidth = 2; for (let x = 0; x < W; x += 60) { c.beginPath(); c.moveTo(x, 660); c.lineTo(x - 40, 1100); c.stroke(); }
+  }
+}
+function checkerMat(x, y, w, h, a, b) {
+  const c = ctx; c.save(); c.beginPath(); c.moveTo(x + 30, y); c.lineTo(x + w - 30, y); c.lineTo(x + w, y + h); c.lineTo(x, y + h); c.closePath(); c.clip();
+  const n = 14; for (let i = 0; i < n; i++) for (let j = 0; j < 3; j++) { c.fillStyle = (i + j) % 2 ? a : b; c.fillRect(x + i * w / n, y + j * h / 3, w / n + 1, h / 3 + 1); }
+  c.restore();
+}
+function drawTable(t) {
+  const c = ctx;
+  rrect(40, 668, 640, 34, 6); fs('#7a5232', OUT, 2); c.fillStyle = '#5c3d24'; c.fillRect(48, 702, 624, 70);
+  [210, 360, 510].forEach((x, i) => {
+    ell(x, 684, 46, 12); fs('#2b2b2b', OUT, 1.5); ell(x, 682, 38, 9); fs('#3d3d3d', null);
+    for (let k = -2; k <= 2; k++) { rrect(x + k * 14 - 6, 677, 11, 9, 2); fs(k % 2 ? '#f2a7a0' : '#d8836f', null); }
+    for (let k = 0; k < 3; k++) { const sx = x - 30 + k * 30 + Math.sin(t * 2 + k + i) * 5; c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 5; c.beginPath(); c.moveTo(sx, 670); c.quadraticCurveTo(sx + 12, 630, sx - 4, 590); c.stroke(); }
+  });
+  [[130, '#2d8a4e'], [290, '#2d8a4e'], [432, '#2d8a4e'], [600, '#c9a227']].forEach(([x, col]) => { rrect(x - 7, 640, 14, 34, 5); fs(col, OUT, 1.2); c.fillStyle = '#fff'; c.fillRect(x - 6, 655, 12, 8); rrect(x - 3.5, 632, 7, 10, 2); fs(col, OUT, 1); });
+  [[160, 666], [270, 664], [460, 666], [570, 665]].forEach(([x, y]) => { rrect(x - 6, y - 14, 12, 16, 2); fs('rgba(220,240,255,0.8)', OUT, 1); });
+  ell(300, 680, 18, 6); fs('#7cb342', OUT, 1); ell(420, 681, 16, 5); fs('#8bc34a', OUT, 1);
+}
+
+// ---- Landmarks: Korean places drawn from a few shared parts --------------------------------
+function skyFor(k) {
+  const c = ctx;
+  if (k === 'night') { sky('#0b1430', '#2c3d6e', 100, 600); c.fillStyle = '#fff'; for (let i = 0; i < 40; i++) { circ((i * 97) % 720, 112 + (i * 53) % 280, (i % 3) * 0.6 + 0.7); c.fill(); } circ(600, 176, 24); fs('#fff6d6', null); }
+  else if (k === 'dusk') { sky('#ff9e7a', '#ffe0b0', 100, 600); circ(560, 360, 48); fs('rgba(255,240,190,0.95)', null); cloud(170, 200, 0.8); }
+  else if (k === 'dawn') { sky('#7d9bd8', '#ffc9a0', 100, 600); circ(360, 452, 58); fs('#ffdf8a', null); }
+  else { sky('#7cc6f2', '#dcf1ff'); cloud(150, 190, 1); cloud(560, 165, 0.8); }
+}
+function ground(k, y0 = 560) {
+  const c = ctx, col = { stone: '#eadfc8', sand: '#f2deb3', grass: '#93d46e', deck: '#b9875a', street: '#cfc8bd', dirt: '#d8c19a' }[k];
+  c.fillStyle = col; c.fillRect(0, y0, W, 1100 - y0);
+  c.strokeStyle = 'rgba(0,0,0,0.08)'; c.lineWidth = 2;
+  if (k === 'deck' || k === 'stone' || k === 'street') for (let y = y0 + 20, i = 0; y < 1100; i++, y += 18 + i * 6) { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+  if (k === 'stone' || k === 'street') for (let i = -6; i <= 6; i++) { c.beginPath(); c.moveTo(360 + i * 60, y0); c.lineTo(360 + i * 190, 1100); c.stroke(); }
+  if (k === 'grass') { c.strokeStyle = 'rgba(60,120,40,0.35)'; for (let i = 0; i < 50; i++) { const x = (i * 53) % 720, y = y0 + 20 + (i * 89) % 500; c.beginPath(); c.moveTo(x, y); c.lineTo(x + 3, y - 9); c.stroke(); } }
+  if (k === 'sand' || k === 'dirt') { c.fillStyle = 'rgba(140,100,60,0.22)'; for (let i = 0; i < 70; i++) { circ((i * 61) % 720, y0 + 10 + (i * 37) % 520, 2); c.fill(); } }
+}
+function roof(cx, y, w, h, col = '#3a3f4b') { // a curved giwa roof, top edge at y, eaves at y+h
+  const c = ctx; c.beginPath(); c.moveTo(cx - w / 2, y + h); c.quadraticCurveTo(cx - w * 0.42, y + h * 0.6, cx - w * 0.36, y); c.lineTo(cx + w * 0.36, y); c.quadraticCurveTo(cx + w * 0.42, y + h * 0.6, cx + w / 2, y + h); c.lineTo(cx + w * 0.44, y + h + 6); c.lineTo(cx - w * 0.44, y + h + 6); c.closePath(); fs(col, OUT);
+}
+function hanok(cx, base, w, k = 1) { // a house: wall, posts, roof
+  const c = ctx, h = 56 * k;
+  c.fillStyle = '#f4ead6'; c.fillRect(cx - w / 2 + 10, base - h, w - 20, h);
+  c.fillStyle = '#8a5a3a'; for (let i = 0; i <= 3; i++) c.fillRect(cx - w / 2 + 10 + i * (w - 26) / 3, base - h, 6, h);
+  c.fillStyle = '#d9c9a8'; c.fillRect(cx - w / 2 + 4, base - 8, w - 8, 8);
+  roof(cx, base - h - 30 * k, w + 26 * k, 30 * k);
+}
+function choga(cx, base, w) { // a thatched house
+  const c = ctx; c.fillStyle = '#efe3c8'; c.fillRect(cx - w / 2 + 8, base - 44, w - 16, 44); c.fillStyle = '#8a5a3a'; c.fillRect(cx - 8, base - 34, 16, 34);
+  c.beginPath(); c.moveTo(cx - w / 2 - 6, base - 40); c.quadraticCurveTo(cx, base - 100, cx + w / 2 + 6, base - 40); c.closePath(); fs('#c9a86a', OUT);
+}
+function gate(cx, base, k) { // 숭례문 · 흥인지문 · 광화문 · 팔달문: a stone base with an arch and a two-storey roof
+  const c = ctx;
+  rrect(cx - 150 * k, base - 90 * k, 300 * k, 90 * k, 4); fs('#cbbfa8', OUT);
+  c.strokeStyle = 'rgba(90,70,50,0.25)'; c.lineWidth = 1.5; for (let y = base - 76 * k; y < base; y += 16 * k) { c.beginPath(); c.moveTo(cx - 150 * k, y); c.lineTo(cx + 150 * k, y); c.stroke(); }
+  c.beginPath(); c.moveTo(cx - 30 * k, base); c.lineTo(cx - 30 * k, base - 50 * k); c.arc(cx, base - 50 * k, 30 * k, Math.PI, 0); c.lineTo(cx + 30 * k, base); c.closePath(); fs('#3a2a20', OUT);
+  c.fillStyle = '#6b4a32'; c.fillRect(cx - 120 * k, base - 150 * k, 240 * k, 60 * k);
+  c.fillStyle = '#b3382f'; for (let i = 0; i < 6; i++) c.fillRect(cx - 114 * k + i * 44 * k, base - 150 * k, 9 * k, 60 * k);
+  c.fillStyle = '#2e8b7f'; c.fillRect(cx - 125 * k, base - 156 * k, 250 * k, 8 * k);
+  roof(cx, base - 196 * k, 300 * k, 40 * k);
+  c.fillStyle = '#6b4a32'; c.fillRect(cx - 90 * k, base - 224 * k, 180 * k, 30 * k); c.fillStyle = '#b3382f'; for (let i = 0; i < 5; i++) c.fillRect(cx - 82 * k + i * 40 * k, base - 224 * k, 7 * k, 30 * k);
+  c.fillStyle = '#2e8b7f'; c.fillRect(cx - 95 * k, base - 228 * k, 190 * k, 6 * k);
+  roof(cx, base - 262 * k, 240 * k, 36 * k);
+}
+function skyline(col, base, lit) { // a far city: blocks of buildings, lit windows at night
+  const c = ctx;
+  for (let i = 0; i < 16; i++) { const x = i * 47 - 10, h = 50 + ((i * 73) % 110); c.fillStyle = i % 2 ? col : shade(col, -0.08); c.fillRect(x, base - h, 44, h + 4); if (lit) { c.fillStyle = 'rgba(255,220,140,0.8)'; for (let y = base - h + 8; y < base - 6; y += 14) for (let wx = x + 6; wx < x + 38; wx += 12) if ((wx * 7 + y * 3) % 5 < 3) c.fillRect(wx, y, 6, 6); } }
+}
+function mtn(col, y = 420) { const c = ctx; c.beginPath(); c.moveTo(0, 560); c.lineTo(0, y + 40); c.quadraticCurveTo(160, y - 90, 330, y); c.quadraticCurveTo(470, y - 120, 720, y + 20); c.lineTo(720, 560); c.closePath(); fs(col, null); }
+function sea(top, col, y0 = 430, y1 = 560, t = 0) {
+  const c = ctx; c.fillStyle = col; c.fillRect(0, y0, W, y1 - y0);
+  c.strokeStyle = 'rgba(255,255,255,0.45)'; c.lineWidth = 2.5; for (let i = 0; i < 12; i++) { const x = (i * 97 + t * 16) % 760 - 20, y = y0 + 10 + (i * 37) % (y1 - y0 - 14); c.beginPath(); c.moveTo(x, y); c.lineTo(x + 26, y); c.stroke(); }
+  if (top) { c.fillStyle = top; c.fillRect(0, y0 - 4, W, 4); }
+}
+function tree(x, y, r, col) { ctx.fillStyle = '#6b4a32'; ctx.fillRect(x - 5, y - 10, 10, 60); circ(x, y - 20, r); fs(col, 'rgba(30,50,40,0.4)', 1.5); }
+const LANDMARK = {
+  namsan(t) {
+    const c = ctx; c.beginPath(); c.moveTo(0, 560); c.quadraticCurveTo(200, 430, 470, 352); c.quadraticCurveTo(620, 380, 720, 450); c.lineTo(720, 560); c.closePath(); fs('#6fa774', null);
+    c.fillStyle = '#e9edf2'; c.fillRect(463, 180, 16, 175); rrect(440, 345, 62, 26, 4); fs('#dfe4ea', OUT, 2); rrect(444, 216, 54, 26, 8); fs('#f1f3f6', OUT, 2); ell(471, 214, 30, 9); fs('#cfd6e0', OUT, 2);
+    c.strokeStyle = '#c0392b'; c.lineWidth = 4; c.beginPath(); c.moveTo(471, 206); c.lineTo(471, 118); c.stroke(); c.strokeStyle = '#fff'; c.setLineDash([8, 8]); c.beginPath(); c.moveTo(471, 202); c.lineTo(471, 122); c.stroke(); c.setLineDash([]);
+    ground('deck');
+    c.strokeStyle = '#7d8796'; c.lineWidth = 4; [524, 550].forEach(y => { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }); c.fillStyle = '#5b6170'; for (let x = 20; x < W; x += 100) c.fillRect(x - 4, 506, 8, 62);
+    for (let i = 0; i < 90; i++) { circ((i * 41) % 720 + 8, 520 + (i * 13) % 36, 5); fs(['#ff6b9a', '#ffd166', '#5ec2e8', '#8ab17d', '#e63946', '#b5a8ff'][i % 6], OUT, 1); }
+  },
+  gwanghwamun() {
+    mtn('#7f9f86', 380); gate(430, 545, 0.85); ground('stone');
+    const c = ctx; rrect(104, 330, 84, 230, 4); fs('#d9d2c3', OUT, 2); rrect(96, 320, 100, 18, 3); fs('#cbc3b2', OUT, 2);
+    rrect(127, 232, 38, 90, 10); fs('#4a5a52', OUT, 2); circ(146, 216, 16); fs('#4a5a52', OUT, 2); poly([128, 208, 164, 208, 146, 186]); fs('#3e4c45', OUT, 1.5);
+    c.strokeStyle = '#2e3934'; c.lineWidth = 6; c.beginPath(); c.moveTo(146, 252); c.lineTo(146, 320); c.stroke(); poly([120, 322, 172, 322, 166, 300, 126, 300]); fs('#4a5a52', OUT, 2);
+  },
+  lotte() {
+    const c = ctx; skyline('#a9bad0', 470);
+    poly([470, 150, 482, 92, 492, 150, 520, 560, 440, 560]); fs('#d7e6f2', OUT, 2);
+    c.strokeStyle = 'rgba(110,140,175,0.5)'; c.lineWidth = 1.5; for (let y = 170; y < 560; y += 24) { const k = (y - 150) / 410; c.beginPath(); c.moveTo(470 - k * 30, y); c.lineTo(492 + k * 28, y); c.stroke(); }
+    c.fillStyle = '#5aa9d6'; c.fillRect(0, 500, W, 60); for (let x = 30; x < W; x += 90) tree(x, 520, 22, '#f7b6c8');
+    ground('street');
+  },
+  bukchon() {
+    skyline('#b4c4d8', 330); for (let r = 0; r < 3; r++) for (let i = 0; i < 5; i++) hanok(70 + i * 150 + (r % 2) * 75, 360 + r * 70, 130, 0.75);
+    ground('stone');
+  },
+  cheonggye(t) {
+    const c = ctx; skyline('#c7a99a', 470); rrect(0, 470, W, 40, 0); fs('#c9bfae', null);
+    c.fillStyle = '#5aa9d6'; c.fillRect(0, 510, W, 50); c.strokeStyle = 'rgba(255,255,255,0.5)'; c.lineWidth = 2; for (let i = 0; i < 8; i++) { const x = (i * 113 + t * 30) % 760 - 20; c.beginPath(); c.moveTo(x, 530 + (i % 3) * 8); c.lineTo(x + 30, 530 + (i % 3) * 8); c.stroke(); }
+    for (let i = 0; i < 8; i++) { ell(60 + i * 86, 536, 26, 9); fs('#bdb5a8', OUT, 1.5); }
+    for (let i = 0; i < 9; i++) { ell(600, 470 - i * 30, 34 - i * 2, 12); fs(i % 2 ? '#3f6fd8' : '#e63946', OUT, 1.5); }
+    ground('stone');
+  },
+  ddp() {
+    const c = ctx; c.beginPath(); c.moveTo(20, 560); c.bezierCurveTo(40, 300, 300, 230, 480, 290); c.bezierCurveTo(640, 330, 720, 420, 720, 560); c.closePath(); fs('#c9ced6', OUT, 2);
+    c.save(); c.clip(); c.fillStyle = 'rgba(255,255,255,0.45)'; for (let y = 240; y < 560; y += 18) for (let x = 20 + (y % 36); x < 720; x += 36) { circ(x, y, 3); c.fill(); } c.restore();
+    ground('street'); for (let i = 0; i < 40; i++) { circ(20 + i * 18, 548 + (i % 2) * 8, 4); fs('#fff', 'rgba(150,150,150,0.6)', 1); }
+  },
+  myeongdong() {
+    const c = ctx; [[0, 260, '#e9d8a6'], [470, 250, '#cdb4db'], [130, 120, '#a8dadc'], [600, 120, '#f4acb7']].forEach(([x, w, col]) => { c.fillStyle = col; c.fillRect(x, 150, w, 410); });
+    const signs = [['화장품', '#e63946'], ['환전', '#1d3557'], ['분식', '#f4a261'], ['카페', '#2a9d8f'], ['옷가게', '#6d597a'], ['안경', '#264653']];
+    signs.forEach(([s, col], i) => { const x = i % 2 ? 520 : 40, y = 180 + Math.floor(i / 2) * 110; rrect(x, y, 160, 64, 8); fs(col, OUT, 2); text(s, x + 80, y + 33, 28, '#fff', 'center', '900'); });
+    c.fillStyle = '#d8d2c6'; c.fillRect(250, 150, 220, 410); poly([300, 150, 360, 60, 420, 150]); fs('#b5651d', OUT, 2);
+    for (let i = 0; i < 6; i++) { c.strokeStyle = '#777'; c.lineWidth = 1; c.beginPath(); c.moveTo(250 + i * 44, 140); c.lineTo(250 + i * 44, 170); c.stroke(); ell(250 + i * 44, 180, 12, 16); fs('#e63946', OUT, 1); }
+    ground('street');
+  },
+  b63() {
+    const c = ctx; skyline('#c6a98e', 460);
+    const g = c.createLinearGradient(400, 0, 560, 0); g.addColorStop(0, '#f4c86b'); g.addColorStop(1, '#c98a2e');
+    poly([410, 560, 410, 170, 540, 120, 540, 560]); c.fillStyle = g; c.fill(); c.strokeStyle = OUT; c.lineWidth = 2; c.stroke();
+    c.strokeStyle = 'rgba(120,70,20,0.35)'; c.lineWidth = 1.2; for (let y = 170; y < 560; y += 14) { c.beginPath(); c.moveTo(410, y); c.lineTo(540, y - 10); c.stroke(); }
+    c.fillStyle = '#6aa8cf'; c.fillRect(0, 500, W, 60); ground('grass');
+  },
+  seoulforest(t) {
+    for (let i = 0; i < 9; i++) tree(40 + i * 82, 470 + (i % 2) * 30, 52, i % 3 ? '#4f9a5b' : '#68b36b');
+    ground('grass'); for (let i = 0; i < 12; i++) { circ(30 + i * 60, 548, 5); fs(['#ffd166', '#fff', '#ff8fab'][i % 3], OUT, 1); }
+  },
+  haeundae(t) {
+    skyline('#a9bad0', 420); sea('#fff', '#3f8fc9', 420, 520, t); ground('sand', 520);
+    [[90, '#e63946'], [250, '#ffd166'], [470, '#2a9d8f'], [640, '#ff8fab']].forEach(([x, col]) => { ctx.strokeStyle = '#666'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x, 520); ctx.lineTo(x, 470); ctx.stroke(); ctx.beginPath(); ctx.moveTo(x - 46, 474); ctx.quadraticCurveTo(x, 430, x + 46, 474); ctx.closePath(); fs(col, OUT, 1.5); });
+  },
+  gwangan(t) {
+    const c = ctx; skyline('#1f2a4a', 420, true); sea(null, '#16244a', 420, 560, t);
+    [180, 540].forEach(x => { c.fillStyle = '#cfd6e0'; c.fillRect(x - 8, 240, 16, 220); });
+    c.strokeStyle = 'rgba(200,220,255,0.8)'; c.lineWidth = 2; [[0, 180], [180, 540], [540, 720]].forEach(([a, b]) => { c.beginPath(); c.moveTo(a, a ? 244 : 400); c.quadraticCurveTo((a + b) / 2, 400, b, b < 720 ? 244 : 400); c.stroke(); });
+    c.fillStyle = '#2b3550'; c.fillRect(0, 400, W, 14);
+    for (let i = 0; i < 36; i++) { circ(i * 20 + 10, 404, 3); fs(['#ff6b9a', '#ffd166', '#5ec2e8', '#8ab17d', '#b5a8ff'][(i + Math.floor(t * 4)) % 5], null); }
+    ground('deck');
+  },
+  gamcheon() {
+    const cols = ['#f4a261', '#2a9d8f', '#e9c46a', '#ff8fab', '#5ec2e8', '#b5a8ff', '#8ab17d', '#fff'];
+    ctx.fillStyle = '#9fb58a'; ctx.fillRect(0, 200, W, 360);
+    for (let r = 0; r < 6; r++) for (let i = 0; i < 10; i++) { const x = i * 76 - 20 + (r % 2) * 30, y = 220 + r * 56; rrect(x, y, 64, 46, 3); fs(cols[(i * 3 + r * 5) % cols.length], OUT, 1.5); ctx.fillStyle = 'rgba(60,60,80,0.5)'; ctx.fillRect(x + 10, y + 12, 12, 12); }
+    ground('stone');
+  },
+  cheomseong() {
+    const c = ctx; mtn('#9cc49a', 420); ground('grass');
+    for (let i = 0; i < 18; i++) { const y = 540 - i * 18, w = 70 - Math.sin(i / 17 * Math.PI) * -8 - i * 1.6; rrect(470 - w / 2, y - 18, w, 18, 3); fs('#d6c7a1', OUT, 1.2); }
+    rrect(442, 200, 56, 18, 2); fs('#cbb98f', OUT, 1.5); c.fillStyle = '#3a2a20'; c.fillRect(462, 400, 18, 22);
+  },
+  bulguksa() {
+    for (let i = 0; i < 6; i++) tree(30 + i * 130, 380, 46, ['#e76f51', '#f4a261', '#e9c46a'][i % 3]);
+    rrect(90, 380, 540, 150, 4); fs('#cbbfa8', OUT, 2); hanok(360, 380, 360, 1.1);
+    const c = ctx; for (let i = 0; i < 9; i++) { c.fillStyle = i % 2 ? '#d9cfba' : '#c7bca6'; c.fillRect(300 - i * 6, 530 - i * 16, 120 + i * 12, 16); }
+    c.beginPath(); c.arc(360, 530, 34, Math.PI, 0); c.fillStyle = '#3a2a20'; c.fill(); ground('stone');
+  },
+  hahoe(t) {
+    mtn('#8fae86', 360); sea(null, '#7bb3d1', 440, 480, t); ground('dirt', 480);
+    for (let i = 0; i < 5; i++) choga(80 + i * 145, 550, 110);
+  },
+  jeonju() {
+    for (let r = 0; r < 4; r++) for (let i = 0; i < 6; i++) roof(i * 130 + (r % 2) * 65, 230 + r * 70, 150, 34, r % 2 ? '#4a505c' : '#3a3f4b');
+    ground('stone');
+  },
+  yeosu(t) {
+    const c = ctx; skyline('#1d2747', 420, true); sea(null, '#142042', 420, 560, t);
+    c.strokeStyle = '#5ec2e8'; c.lineWidth = 4; c.beginPath(); c.moveTo(60, 400); c.quadraticCurveTo(360, 300, 660, 400); c.stroke();
+    for (let i = 0; i < 24; i++) { const x = 60 + i * 26, y = 400 - Math.sin(i / 23 * Math.PI) * 50; circ(x, y, 3); fs(['#ff6b9a', '#ffd166', '#5ec2e8'][i % 3], null); }
+    c.fillStyle = 'rgba(255,240,200,0.35)'; for (let i = 0; i < 10; i++) c.fillRect(560 + (i % 2) * 20, 440 + i * 12, 60, 3);
+    ground('deck');
+  },
+  suncheon(t) {
+    const c = ctx; mtn('#b88f6a', 400); c.fillStyle = '#d8b35c'; c.fillRect(0, 430, W, 130);
+    c.strokeStyle = '#a8833a'; c.lineWidth = 2; for (let i = 0; i < 80; i++) { const x = (i * 37) % 740, y = 440 + (i * 23) % 110, sw = Math.sin(t * 2 + i) * 6; c.beginPath(); c.moveTo(x, y + 20); c.quadraticCurveTo(x + sw, y, x + sw * 1.5, y - 14); c.stroke(); }
+    ground('deck');
+  },
+  damyang(t) {
+    const c = ctx; c.fillStyle = '#cfe6b8'; c.fillRect(0, 100, W, 460);
+    for (let i = 0; i < 22; i++) { const x = (i * 71) % 740 - 10, w = 10 + (i % 4) * 3; c.fillStyle = i % 2 ? '#4f8a3c' : '#6aa84f'; c.fillRect(x, 100, w, 460); c.fillStyle = 'rgba(30,60,20,0.4)'; for (let y = 150 + (i % 3) * 20; y < 560; y += 60) c.fillRect(x, y, w, 3); }
+    c.fillStyle = 'rgba(255,255,220,0.18)'; poly([300, 100, 420, 100, 520, 560, 200, 560]); c.fill(); ground('dirt');
+  },
+  nami() {
+    const c = ctx; for (let i = 0; i < 6; i++) { const k = 1 - i * 0.12; [-1, 1].forEach(s => { const x = 360 + s * (300 - i * 46); c.fillStyle = '#6b4a32'; c.fillRect(x - 5 * k, 560 - 380 * k, 10 * k, 380 * k); poly([x, 140 + i * 40, x - 34 * k, 470 - i * 10, x + 34 * k, 470 - i * 10]); fs(['#3a7d5c', '#4f9a5b', '#c27d38'][i % 3], OUT, 1.2); }); }
+    ground('dirt'); c.fillStyle = 'rgba(194,125,56,0.5)'; for (let i = 0; i < 40; i++) { circ((i * 53) % 720, 570 + (i * 29) % 500, 3); c.fill(); }
+  },
+  hwaseong() {
+    const c = ctx; rrect(0, 420, W, 120, 0); fs('#cbbfa8', OUT, 2);
+    for (let x = 0; x < W; x += 40) { rrect(x + 4, 396, 30, 26, 2); fs('#c4b79c', OUT, 1.5); }
+    c.strokeStyle = 'rgba(90,70,50,0.25)'; c.lineWidth = 1.5; for (let y = 440; y < 540; y += 18) { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+    gate(360, 545, 0.62); ground('grass');
+  },
+  seongsan(t) {
+    const c = ctx; sea(null, '#4d79b8', 440, 560, t);
+    c.beginPath(); c.moveTo(120, 460); c.lineTo(220, 300); c.lineTo(250, 280); c.lineTo(470, 280); c.lineTo(500, 300); c.lineTo(620, 460); c.closePath(); fs('#5d8a55', OUT, 2);
+    c.strokeStyle = 'rgba(40,60,30,0.4)'; c.lineWidth = 2; for (let i = 0; i < 9; i++) { c.beginPath(); c.moveTo(250 + i * 26, 290); c.lineTo(200 + i * 46, 450); c.stroke(); }
+    ground('grass');
+  },
+  namdaemun() { skyline('#b4c4d8', 360); gate(360, 552, 1.0); ground('stone'); },
+  dongdaemun(t) {
+    const c = ctx; skyline('#26305a', 360, true); gate(360, 520, 0.9);
+    c.beginPath(); c.moveTo(160, 560); c.quadraticCurveTo(360, 450, 560, 560); c.lineTo(540, 560); c.quadraticCurveTo(360, 474, 180, 560); c.closePath(); fs('#a59b88', OUT, 2);
+    ground('street');
+  },
+};
+function drawLandmarkBG(pl, t) {
+  skyFor(pl.sky); LANDMARK[pl.lm || pl.id](t);
+  if (pl.sky === 'night') { ctx.fillStyle = 'rgba(10,20,60,0.32)'; ctx.fillRect(0, 560, W, 540); }
+}
+
+// ---- The photographer -------------------------------------------------------------------
+const CAM = { x: 98, y: 1082, s: 1.25 };
+const camEye = () => ({ x: CAM.x + 10 * CAM.s, y: CAM.y - 121 * CAM.s });
+function drawCam(ph) {
+  const c = ctx, L = ph.look && ph.look.who === 'cam' ? ph.look : null;
+  const caught = ph.phase === 'caught', looking = !!L || caught;
+  const inhale = ph.cue && ph.phase === 'live';
+  c.save(); c.translate(CAM.x, CAM.y); c.scale(CAM.s, CAM.s);
+  c.fillStyle = 'rgba(40,30,20,0.22)'; ell(0, 0, 24, 6); c.fill();
+  limb([-8, -54, -10, -6], '#3b3f4a', 12); limb([8, -54, 12, -6], '#3b3f4a', 12);
+  ell(-11, -3, 9, 4.5); fs('#222', OUT, 1.2); ell(13, -3, 9, 4.5); fs('#222', OUT, 1.2);
+  rrect(-16, -66, 32, 16, 5); fs('#3b3f4a', OUT);
+  c.translate(0, inhale ? -3.5 : 0);
+  rrect(-18, -103, 36, 50, 10); fs('#8d99ae', OUT);
+  rrect(-18, -102, 14, 46, 5); fs('#c2a878', OUT, 1.2); rrect(4, -102, 14, 46, 5); fs('#c2a878', OUT, 1.2);
+  rrect(-15, -82, 9, 9, 2); fs('#ad9264', null); rrect(6, -82, 9, 9, 2); fs('#ad9264', null);
+  c.fillStyle = '#efc49f'; c.fillRect(-4.5, -108, 9, 8);
+  circ(0, -120, 16.5); fs('#efc49f', OUT);
+  if (looking) {
+    c.beginPath(); c.moveTo(-16, -112); c.arc(0, -120, 17, Math.PI * 0.62, Math.PI * 1.62); c.closePath(); fs('#2a1c16', OUT, 1.2);
+    circ(9, -121, 2.3); fs('#2a1e1e', null); poly([15, -119, 20, -114, 15, -112]); fs('#efc49f', OUT, 1);
+    c.strokeStyle = '#2a1e1e'; c.lineWidth = 1.5; c.beginPath(); c.moveTo(6, -126); c.lineTo(12, -127); c.stroke();
+    if (caught) { ell(10, -108, 2.6, 3.4); fs('#8a2f2f', null); }
+  } else {
+    c.beginPath(); c.arc(0, -120, 17, Math.PI * 0.45, Math.PI * 1.85); c.closePath(); fs('#2a1c16', OUT, 1.2);
+    circ(-15, -118, 3.6); fs('#efc49f', OUT, 1.2);
+  }
+  c.beginPath(); c.arc(0, -125, 16, Math.PI * 1.05, Math.PI * 1.95); c.closePath(); fs('#2b4c7e', OUT, 1.2); ell(-15, -127, 8, 3.2, 0.3); fs('#24406a', OUT, 1);
+  if (!looking) {
+    limb([15, -97, 30, -110, 24, -126], '#8d99ae', 9);
+    rrect(6, -140, 32, 22, 4); fs('#26262b', OUT, 1.5); rrect(34, -136, 12, 15, 3); fs('#3a3a42', OUT, 1.2); circ(46, -128, 4); fs('#7fb3d5', '#111', 1);
+    rrect(12, -146, 12, 6, 2); fs('#3a3a42', OUT, 1);
+    const lampOn = ph.cue && Math.floor(ph.t * 10) % 2 === 0;
+    circ(32, -143, 3.4); fs(lampOn ? '#ff2e2e' : '#5a1f1f', OUT, 1);
+    if (lampOn) { c.fillStyle = 'rgba(255,60,60,0.35)'; circ(32, -143, 10); c.fill(); }
+    limb([-15, -97, -32, -126, -26, -154], '#8d99ae', 9);
+    const n = ph.fingers;
+    for (let i = 0; i < n; i++) { const a = -Math.PI / 2 + (i - (n - 1) / 2) * 0.32; limb([-26, -156, -26 + Math.cos(a) * 12, -156 + Math.sin(a) * 12], '#efc49f', 3.6); }
+    circ(-26, -155, 5.5); fs('#efc49f', OUT, 1.3);
+  } else {
+    c.strokeStyle = '#222'; c.lineWidth = 1.5; c.beginPath(); c.moveTo(-10, -100); c.lineTo(4, -84); c.moveTo(10, -100); c.lineTo(8, -84); c.stroke();
+    rrect(-6, -86, 26, 17, 3); fs('#26262b', OUT, 1.3); circ(20, -78, 5); fs('#3a3a42', OUT, 1);
+    limb([15, -97, 24, -82, 16, -76], '#8d99ae', 9);
+    if (caught) { limb([-15, -97, 8, -122, 32, -146], '#8d99ae', 9); limb([32, -146, 42, -156], '#efc49f', 3.6); circ(32, -146, 5); fs('#efc49f', OUT, 1.3); }
+    else { limb([-15, -97, -20, -76, -18, -58], '#8d99ae', 9); circ(-18, -58, 4.8); fs('#efc49f', OUT, 1.3); }
+  }
+  c.restore();
+  if (inhale) { text('흡', CAM.x + 70, CAM.y - 228, 24, '#c0392b', 'center', '900'); c.strokeStyle = 'rgba(192,57,43,0.7)'; c.lineWidth = 2; for (let i = 0; i < 3; i++) { c.beginPath(); c.arc(CAM.x + 44, CAM.y - 200, 10 + i * 6, -0.8, 0.2); c.stroke(); } }
+}
+
+// ---- Saving: one player's browser only (localStorage) -------------------------------------
+const cs = { on: false, signedIn: false, ready: false, dirty: false, lastUp: 0, offer: null, confirm: false, busy: false, checked: false, checking: false, lastCheck: 0 }; // cloud save state; checked: the Google album was read and settled, so uploading cannot wipe it
+const store = { get(k, d) { try { const v = localStorage.getItem('photobomb.' + k); return v ? JSON.parse(v) : d; } catch (_) { return d; } },
+  set(k, v) { if (SIM) return; try { localStorage.setItem('photobomb.' + k, JSON.stringify(v)); localStorage.setItem('photobomb.savedAt', String(Date.now())); } catch (_) {} cs.dirty = true; } };
+let album = store.get('album', { pages: 0, best: 0, tripLevel: 0 });
+let stats = Object.assign({ photos: 0, success: 0, endlessBest: 0, stamps: 0, lastStamp: 0, streak: 0, bonus: 0, placeOk: {}, equip: {}, seenOpen: 0 }, store.get('stats', {}));
+const saveStats = () => store.set('stats', stats);
+function dayKey() { const d = params.get('day') ? new Date(params.get('day')) : new Date(); return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate(); }
+function lcg(s) { s = s >>> 0; return () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296; } // content picks that must not touch the game's rng
+
+// Customisation: 51 pieces in five slots, opened by playing (looks only, never power).
+// need: s success photos · d stamps · e endless best · p successes at one place · t trips finished · b bonus missions
+const COSMETICS = [
+  ['h_beanie', 'hat', '줄무늬 비니', { acc: ['beanie'] }, ['s', 0]],
+  ['h_beanie_y', 'hat', '노랑 비니', { acc: ['beanie'], beanieC: '#ffc928' }, ['s', 5]],
+  ['h_cap_r', 'hat', '빨간 야구 모자', { acc: ['cap'], capC: '#e63946' }, ['s', 8]],
+  ['h_cap_b', 'hat', '파란 응원 모자', { acc: ['cap'], capC: '#1d4ed8' }, ['p', 3, 'ballpark']],
+  ['h_flower', 'hat', '꽃핀', { acc: ['flowerpin'] }, ['s', 20]],
+  ['h_party', 'hat', '파티 모자', { acc: ['partyhat'] }, ['p', 3, 'river']],
+  ['h_mortar', 'hat', '학사모', { acc: ['mortar'] }, ['p', 3, 'grad']],
+  ['h_crown', 'hat', '왕관', { acc: ['crown'] }, ['s', 50]],
+  ['h_tiara', 'hat', '티아라', { acc: ['tiara'] }, ['p', 3, 'wedding']],
+  ['h_gat', 'hat', '갓', { acc: ['gat'] }, ['p', 5, 'palace']],
+  ['h_bucket', 'hat', '벙거지', { acc: ['bucket'], capC: '#c2b280' }, ['d', 3]],
+  ['h_band', 'hat', '머리띠', { acc: ['headband'], capC: '#ff6b9a' }, ['s', 30]],
+  ['h_cat', 'hat', '고양이 귀', { acc: ['catears'] }, ['e', 15]],
+  ['h_flowercrown', 'hat', '화관', { acc: ['flowercrown'] }, ['b', 10]],
+  ['h_straw', 'hat', '밀짚 벙거지', { acc: ['bucket'], capC: '#e9c46a' }, ['p', 2, 'haeundae']],
+  ['h_hike', 'hat', '등산 모자', { acc: ['cap'], capC: '#2a9d8f' }, ['p', 2, 'suncheon']],
+  ['t_yellow', 'top', '노란 후드티', { topKind: 'hoodie', top: '#ffc928' }, ['s', 0]],
+  ['t_pink', 'top', '분홍 후드티', { topKind: 'hoodie', top: '#ff9db5' }, ['s', 3]],
+  ['t_mint', 'top', '민트 후드티', { topKind: 'hoodie', top: '#8fd3c1' }, ['s', 12]],
+  ['t_black', 'top', '검정 후드티', { topKind: 'hoodie', top: '#2b2d42' }, ['e', 25]],
+  ['t_stripe', 'top', '줄무늬 티', { topKind: 'stripe', top: '#457b9d' }, ['s', 15]],
+  ['t_red', 'top', '빨간 티', { topKind: 'tee', top: '#e63946' }, ['s', 40]],
+  ['t_shirt', 'top', '하늘 셔츠', { topKind: 'shirt', top: '#cfe1f3' }, ['p', 3, 'bbq']],
+  ['t_suit', 'top', '정장', { topKind: 'suit', top: '#2b2d42' }, ['p', 5, 'wedding']],
+  ['t_cardigan', 'top', '가디건', { topKind: 'cardigan', top: '#c9a27e' }, ['s', 25]],
+  ['t_vest', 'top', '등산 조끼', { topKind: 'vest', top: '#e76f51' }, ['t', 3]],
+  ['t_hanbok_y', 'top', '노랑 저고리', { topKind: 'hanbok', top: '#ffd166' }, ['p', 3, 'palace']],
+  ['t_hanbok_p', 'top', '분홍 저고리', { topKind: 'hanbok', top: '#f7a8c4' }, ['d', 5]],
+  ['t_uniform', 'top', '응원 유니폼', { topKind: 'stripe', top: '#1d4ed8' }, ['p', 5, 'ballpark']],
+  ['t_gown', 'top', '졸업 가운', { topKind: 'gown', top: '#1f2a4a', bottomType: 'gown' }, ['p', 5, 'grad']],
+  ['t_white', 'top', '와이셔츠', { topKind: 'shirt', top: '#f6f6f2' }, ['p', 2, 'lotte']],
+  ['t_school', 'top', '교복 셔츠', { topKind: 'shirt', top: '#f4f6fa' }, ['p', 2, 'cheomseong']],
+  ['t_hawaii', 'top', '꽃무늬 셔츠', { topKind: 'stripe', top: '#ff8fab' }, ['p', 3, 'haeundae']],
+  ['t_night', 'top', '남색 후드티', { topKind: 'hoodie', top: '#3d405b' }, ['p', 2, 'yeosu']],
+  ['b_jeans', 'bottom', '청바지', { bottomType: 'pants', bottom: '#3d5a99' }, ['s', 0]],
+  ['b_beige', 'bottom', '베이지 바지', { bottomType: 'pants', bottom: '#c2b280' }, ['s', 6]],
+  ['b_black', 'bottom', '검정 바지', { bottomType: 'pants', bottom: '#2b2d42' }, ['s', 18]],
+  ['b_shorts', 'bottom', '반바지', { bottomType: 'shorts', bottom: '#264653' }, ['p', 5, 'river']],
+  ['b_skirt', 'bottom', '치마', { bottomType: 'skirt', bottom: '#e9c46a' }, ['s', 28]],
+  ['b_long', 'bottom', '긴 치마', { bottomType: 'longskirt', bottom: '#cdb4db' }, ['d', 4]],
+  ['b_hanbok', 'bottom', '한복 치마', { bottomType: 'hanbok', bottom: '#e5484d' }, ['p', 8, 'palace']],
+  ['b_suit', 'bottom', '정장 바지', { bottomType: 'suit', bottom: '#1b1b1f' }, ['e', 10]],
+  ['b_school', 'bottom', '교복 바지', { bottomType: 'pants', bottom: '#2b3a5c' }, ['p', 2, 'gamcheon']],
+  ['b_hike', 'bottom', '등산 바지', { bottomType: 'pants', bottom: '#5c6b73' }, ['p', 2, 'seongsan']],
+  ['r_short', 'hair', '짧은 머리', { hair: 'short', hc: '#2a1c16' }, ['s', 0]],
+  ['r_brown', 'hair', '갈색 짧은 머리', { hair: 'short', hc: '#7a4b2a' }, ['s', 4]],
+  ['r_bob', 'hair', '단발', { hair: 'bob', hc: '#2a1c16' }, ['s', 10]],
+  ['r_long', 'hair', '긴 머리', { hair: 'long', hc: '#3b2719' }, ['s', 22]],
+  ['r_pony', 'hair', '포니테일', { hair: 'pony', hc: '#5b3a22' }, ['s', 32]],
+  ['r_bun', 'hair', '올림머리', { hair: 'bun', hc: '#2a1c16' }, ['d', 2]],
+  ['r_curly', 'hair', '뽀글 파마', { hair: 'curly', hc: '#8b5a2b' }, ['s', 45]],
+  ['r_side', 'hair', '가르마', { hair: 'side', hc: '#1d1d24' }, ['t', 2]],
+  ['p_none', 'prop', '없음', { acc: [] }, ['s', 0]],
+  ['p_glasses', 'prop', '안경', { acc: ['glasses'] }, ['s', 2]],
+  ['p_sun', 'prop', '선글라스', { acc: ['sunglasses'] }, ['p', 3, 'subway']],
+  ['p_bag', 'prop', '배낭', { acc: ['backpack'], pack: '#4c7a5a' }, ['t', 1]],
+  ['p_tie', 'prop', '넥타이', { acc: ['tie'], tieC: '#c0392b' }, ['p', 5, 'bbq']],
+  ['p_bouquet', 'prop', '부케', { acc: ['bouquet'] }, ['p', 8, 'wedding']],
+  ['p_bow', 'prop', '나비넥타이', { acc: ['bowtie'] }, ['b', 25]],
+].map(([id, slot, name, look, need]) => ({ id, slot, name, look, need }));
+// Dress codes: each place has one, and every piece that fits it adds points to a good photo (looks only, never power).
+const DRESS = { // theme: [name, pieces that fit]
+  hanbok: ['한복', ['h_gat', 'h_flower', 't_hanbok_y', 't_hanbok_p', 'b_hanbok', 'r_bun']],
+  grad: ['졸업식', ['h_mortar', 't_gown', 'p_bouquet', 't_cardigan', 'b_long']],
+  picnic: ['피크닉', ['h_party', 'h_bucket', 'b_shorts', 'p_sun', 't_stripe', 't_red']],
+  wedding: ['하객 정장', ['t_suit', 'b_suit', 'p_tie', 'p_bow', 'h_tiara', 'p_bouquet', 'b_long']],
+  office: ['회사원', ['t_white', 't_shirt', 't_suit', 'b_suit', 'b_black', 'p_tie', 'p_glasses', 'r_side']],
+  fan: ['응원복', ['h_cap_b', 't_uniform', 'h_cap_r', 'h_band']],
+  family: ['가족 나들이', ['t_cardigan', 'b_long', 'b_beige', 'r_curly', 'p_glasses', 't_hanbok_y']],
+  tour: ['관광객', ['h_cap_r', 'h_bucket', 'p_bag', 'p_sun', 't_stripe']],
+  friends: ['나들이', ['t_pink', 't_mint', 't_red', 'h_cat', 'h_band', 'h_flower', 'b_skirt']],
+  student: ['교복', ['t_school', 'b_school', 'p_bag', 'p_tie', 'p_glasses']],
+  beach: ['바닷가', ['t_hawaii', 'h_straw', 'b_shorts', 'p_sun', 'h_bucket']],
+  night: ['밤 나들이', ['t_night', 't_black', 'b_black', 't_cardigan', 'h_beanie_y']],
+  hiker: ['등산복', ['t_vest', 'h_hike', 'b_hike', 'p_bag', 'h_bucket']],
+};
+const DRESS_OF = { palace: 'hanbok', grad: 'grad', river: 'picnic', wedding: 'wedding', bbq: 'office', subway: 'friends', ballpark: 'fan', studio: 'family' };
+const dressOf = pl => DRESS[DRESS_OF[pl.id] || pl.crowd] || null;
+function dressFit(pl) { // how many of the pieces you wear fit this place's dress code
+  const d = dressOf(pl); if (!d) return 0;
+  const eq = Object.assign({}, DEFAULT_EQUIP, stats.equip);
+  return Math.min(tune.dressMaxPieces, SLOTS.filter(([k]) => d[1].includes(eq[k])).length);
+}
+const themesOf = id => Object.values(DRESS).filter(d => d[1].includes(id)).map(d => d[0]);
+const SLOTS = [['hat', '모자'], ['top', '상의'], ['bottom', '하의'], ['hair', '머리'], ['prop', '소품']];
+const DEFAULT_EQUIP = { hat: 'h_beanie', top: 't_yellow', bottom: 'b_jeans', hair: 'r_short', prop: 'p_none' };
+const cosOf = id => COSMETICS.find(c => c.id === id);
+function cosOpen(it) {
+  const [k, n, pid] = it.need;
+  return k === 's' ? stats.success >= n : k === 'd' ? stats.stamps >= n : k === 'e' ? stats.endlessBest >= n
+    : k === 'p' ? (stats.placeOk[pid] || 0) >= n : k === 't' ? album.tripLevel >= n : (stats.bonus || 0) >= n;
+}
+function needText(it) {
+  const [k, n, pid] = it.need, pl = PLACES.find(p => p.id === pid);
+  return k === 's' ? `성공 사진 ${n}장` : k === 'd' ? `도장 ${n}개` : k === 'e' ? `무한 ${n}장 버티기` : k === 'p' ? `${pl.name} ${n}번 성공` : k === 't' ? `여행 ${n}번 끝내기` : `보너스 미션 ${n}개`;
+}
+const cosOpenCount = () => COSMETICS.filter(cosOpen).length;
+function checkUnlocks() { // tell the player once when something new opens
+  const n = cosOpenCount();
+  if (n > (stats.seenOpen || 0)) { if (stats.seenOpen) toast(`새 꾸미기 ${n - stats.seenOpen}개! 꾸미기에서 입어 보세요`); stats.seenOpen = n; saveStats(); }
+}
+function playerFig(o) {
+  const look = Object.assign({}, PLAYER_LOOK, { capC: '#2b6cb0', acc: [] }), eq = Object.assign({}, DEFAULT_EQUIP, stats.equip);
+  let acc = [];
+  if (eq.top !== 't_gown' && eq.bottom) Object.assign(look, cosOf(eq.bottom).look);
+  for (const [slot] of SLOTS) { if (slot === 'bottom' && eq.top === 't_gown') continue; const it = cosOf(eq[slot]) || cosOf(DEFAULT_EQUIP[slot]); const l = Object.assign({}, it.look); if (l.acc) { acc = acc.concat(l.acc); delete l.acc; } Object.assign(look, l); }
+  return Object.assign(look, { acc, pose: 'att', breath: 0, lift: 0, tip: false }, o);
+}
+
+// Today's to-dos: three a day from this list, the same for everyone on a date.
+const MISSION_POOL = [
+  { id: 'shots', text: n => `사진 ${n}장 찍기`, n: 10 },
+  { id: 'pres80', text: () => '존재감 80% 넘는 사진 찍기', n: 1 },
+  { id: 'heart', text: n => `하트 포즈로 ${n}번 성공`, n: 3 },
+  { id: 'fake', text: () => '"잠깐만요!"에 안 낚이고 성공', n: 1 },
+  { id: 'clean', text: () => '한 번도 안 들키고 여행 끝내기', n: 1 },
+  { id: 'endless', text: n => `무한 모드에서 ${n}장 버티기`, n: 12 },
+  { id: 'daily', text: () => '오늘의 사진 찍기', n: 1 },
+  { id: 'place', text: (n, p) => `${p}에서 성공하기`, n: 1 },
+  { id: 'boss', text: () => '부장님 몰래 회식 사진 성공', n: 1 },
+];
+let missions = null;
+
+// ---- Cloud save (Google Play Games, app only; cloud.js). The phone's save stays the one that plays;
+// the cloud copy is the whole photobomb.* storage in one JSON, sent up when it changed.
+function localSave() { // {v, at, keys}: every photobomb.* key but the language
+  const keys = {};
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('photobomb.') && k !== 'photobomb.lang') keys[k] = localStorage.getItem(k); } } catch (_) {}
+  return { v: 1, at: +(keys['photobomb.savedAt'] || 0), keys };
+}
+const hasLocalSave = () => { const k = localSave().keys; return !!(k['photobomb.album'] || k['photobomb.stats']); };
+function saveSummary(sv) { // '앨범 3쪽 · 성공 사진 12장' from a save blob
+  const j = k => { try { return JSON.parse(sv.keys['photobomb.' + k] || 'null'); } catch (_) { return null; } };
+  const a = j('album') || {}, st = j('stats') || {};
+  return `앨범 ${a.pages || 0}쪽 · 성공 사진 ${st.success || 0}장`;
+}
+// The 'at' of the cloud album this phone last read or wrote. Outside photobomb.* so it is never part of a save.
+const SYNC_KEY = 'photobombCloudSyncAt';
+const syncedAt = () => { try { return +(localStorage.getItem(SYNC_KEY) || 0); } catch (_) { return 0; } };
+const setSynced = at => { try { localStorage.setItem(SYNC_KEY, String(at || 0)); } catch (_) {} };
+async function cloudUpload(force) {
+  if (!cs.ready || !cs.on || !cs.signedIn || !cs.checked || cs.busy || (!cs.dirty && !force)) return false;
+  cs.busy = true; cs.dirty = false; const sv = localSave(); // cleared first: a change made during the upload goes up next time
+  const ok = await Cloud.save(JSON.stringify(sv), saveSummary(sv));
+  cs.busy = false; if (ok) { cs.lastUp = Date.now(); setSynced(sv.at); } else cs.dirty = true;
+  return ok;
+}
+// Reads the Google album and decides, before anything is sent up. 'offer': it differs from this phone in a way
+// this phone has not seen (another phone, or a new phone that played first), so the player picks; 'ok': safe to
+// upload; 'fail': could not read it, so nothing is uploaded and it is tried again later.
+async function cloudCheck() {
+  if (cs.checking) return 'busy';
+  cs.checking = true; cs.lastCheck = Date.now();
+  const r = await withTimeout(Cloud.read(), tune.cloudBootWait, { ok: false, data: null });
+  cs.checking = false;
+  if (!r.ok) { cs.checked = false; return 'fail'; }
+  let sv = null; try { sv = r.data && JSON.parse(r.data); } catch (_) {}
+  if (sv && sv.keys && sv.at !== syncedAt() && sv.at !== localSave().at) { cs.offer = sv; cs.confirm = false; return 'offer'; }
+  if (sv && sv.keys) setSynced(sv.at);
+  cs.checked = true; return 'ok';
+}
+function withTimeout(p, s, d) { return Promise.race([p, new Promise(r => setTimeout(() => r(d), s * 1000))]); }
+async function cloudBoot() { // before anything starts: is there a newer album in the Google account?
+  const st = await withTimeout(Cloud.status(), tune.cloudBootWait, { on: false, signedIn: false });
+  cs.on = st.on; cs.signedIn = st.signedIn;
+  if (cs.on && cs.signedIn && (await cloudCheck()) === 'offer') { scene = 'cloudAsk'; return; }
+  cloudDone();
+}
+function cloudDone() { cs.ready = true; cs.offer = null; cs.confirm = false; if (scene === 'cloudWait' || scene === 'cloudAsk') scene = 'title'; }
+function cloudTake() { // the Google account's album replaces this phone's, then the game starts over with it
+  const sv = cs.offer;
+  try { Object.keys(localSave().keys).forEach(k => localStorage.removeItem(k)); Object.entries(sv.keys).forEach(([k, v]) => localStorage.setItem(k, v)); } catch (_) {}
+  setSynced(sv.at); location.reload();
+}
+function cloudKeepPhone() { cs.ready = true; cs.checked = true; cs.dirty = true; cloudUpload(true); cloudDone(); } // the player chose this phone's album over the Google one
+setInterval(async () => {
+  // a check that failed (no network, slow start) is tried again every 30 s, only on the title so an offer never cuts into a photo
+  if (cs.ready && cs.on && cs.signedIn && !cs.checked && scene === 'title' && Date.now() - cs.lastCheck > 30000 && (await cloudCheck()) === 'offer' && scene === 'title') scene = 'cloudAsk';
+  if (cs.dirty && Date.now() - cs.lastUp >= tune.cloudSaveEvery * 1000) cloudUpload();
+}, 5000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') cloudUpload(); });
+async function cloudSignedIn() { // after any sign-in: read the Google album first, upload only when that is settled
+  submitBests(); toast('구글 계정에 연결됐어요');
+  const c = await cloudCheck();
+  if (c === 'offer') { if (scene === 'title' || scene === 'cloud') scene = 'cloudAsk'; } // elsewhere (a results screen): asked on the title, by the 30 s re-check
+  else if (c === 'ok') { cs.dirty = true; cloudUpload(); }
+}
+async function cloudSignIn() { cs.signedIn = await Cloud.signIn(); if (cs.signedIn) cloudSignedIn(); }
+async function cloudSaveNow() {
+  if (!cs.checked) { const c = await cloudCheck(); if (c === 'offer') { scene = 'cloudAsk'; return; } }
+  cs.dirty = true; toast((await cloudUpload(true)) ? '구글 계정에 저장했어요' : '지금은 저장할 수 없어요');
+}
+function minutesAgo(t) { const m = Math.floor((Date.now() - t) / 60000); return m < 1 ? '방금' : m < 60 ? `${m}분 전` : m < 1440 ? `${Math.floor(m / 60)}시간 전` : `${Math.floor(m / 1440)}일 전`; }
+
+function todayMissions() {
+  const day = dayKey();
+  if (missions && missions.day === day) return missions;
+  missions = store.get('missions.' + day, null);
+  if (!missions) {
+    const r = lcg(day * 31 + 7), pool = MISSION_POOL.slice(), list = [];
+    while (list.length < 3) { const m = pool.splice(Math.floor(r() * pool.length), 1)[0]; const place = m.id === 'place' ? PLACES[Math.floor(r() * 5)].name : null; list.push({ id: m.id, n: m.n, place, prog: 0 }); }
+    missions = { day, list, stamped: false };
+  }
+  return missions;
+}
+const missionText = m => MISSION_POOL.find(p => p.id === m.id).text(m.n, m.place);
+function progress(id, amt = 1, opt = {}) {
+  const ms = todayMissions(); let changed = false;
+  ms.list.forEach(m => {
+    if (m.id !== id || m.prog >= m.n) return;
+    if (m.place && opt.place !== m.place) return;
+    m.prog = id === 'endless' ? Math.min(m.n, Math.max(m.prog, amt)) : Math.min(m.n, m.prog + amt);
+    changed = true;
+    if (m.prog >= m.n) toast('할 일 완료: ' + missionText(m));
+  });
+  if (changed && !ms.stamped && ms.list.every(m => m.prog >= m.n)) {
+    ms.stamped = true; stats.stamps++;
+    const y = new Date(); y.setDate(y.getDate() - 1); const yk = y.getFullYear() * 10000 + (y.getMonth() + 1) * 100 + y.getDate();
+    stats.streak = stats.lastStamp === yk ? stats.streak + 1 : 1; stats.lastStamp = ms.day; saveStats();
+    toast(`오늘의 도장 쾅! 연속 ${stats.streak}일`); sfxLaugh(); checkUnlocks();
+  }
+  if (changed) store.set('missions.' + ms.day, ms);
+}
+function dailyLeft() { const d = store.get('dailytries.' + dayKey(), { used: 0, bonus: 0 }); return tune.dailyTries + d.bonus - d.used; }
+function useDaily(bonus) { const k = 'dailytries.' + dayKey(), d = store.get(k, { used: 0, bonus: 0 }); if (bonus) d.bonus++; else d.used++; store.set(k, d); }
+
+// A book of every photo you got into: small JPEGs, the newest 48.
+let book = store.get('book', []), bookImgs = [], bookPage = 0;
+function addToBook(ph) {
+  if (SIM || !ph.img) return;
+  const t = document.createElement('canvas'); t.width = 150; t.height = 200;
+  t.getContext('2d').drawImage(ph.img, 0, 0, 150, 200);
+  try { book.unshift({ img: t.toDataURL('image/jpeg', 0.6), place: ph.pl.name, score: ph.result.score, day: dayKey() }); book = book.slice(0, 48); store.set('book', book); bookImgs = []; } catch (_) {}
+}
+
+// Toasts: short notes over any screen.
+const toasts = [];
+function toast(s) { toasts.push({ s, t: 0 }); if (toasts.length > 3) toasts.shift(); }
+
+// ---- Scenes ------------------------------------------------------------------------------
+let scene, state, gameTime = 0;
+function reset() {
+  seed = Number(params.get('seed')) || CONFIG.seed;
+  state = { t: 0, score: 0, gained: '', mode: 'trip', trip: 0, idx: 0, photos: [], strikes: 0, maxStrikes: tune.strikesPerTrip, awkward: 0, continued: false, total: 0, ph: null, saved: false, n: 0, tier: 0, order: FIRST_TRIP };
+}
+function startTrip() {
+  reset(); state.trip = album.tripLevel; seed = (seed + state.trip * 7919 + nextPlay()) | 0;
+  if (state.trip > 0) { // a random five, never opening on the place the last photo was in
+    const pool = unlockedPlaces().slice(), o = [];
+    while (o.length < 5) { const cand = pool.filter(i => o.length > 0 || i !== album.lastPi); const pi = cand[Math.floor(rng() * cand.length)]; pool.splice(pool.indexOf(pi), 1); o.push(pi); }
+    state.order = o;
+  }
+  startPhoto(state.order[0], 0); scene = 'play';
+}
+function nextPlay() { if (params.has('seed')) return 0; stats.plays = (stats.plays || 0) + 1; saveStats(); return stats.plays * 104729; } // a new run is a new script, unless ?seed= pins it
+function startEndless() {
+  reset(); state.mode = 'endless'; state.maxStrikes = tune.endlessLives; state.trip = 1; seed = (seed * 31 + 17 + nextPlay()) | 0;
+  state.lastPi = album.lastPi != null ? album.lastPi : -1; nextEndless(); scene = 'play';
+}
+function nextEndless() {
+  const pool = unlockedPlaces().filter(i => i !== state.lastPi);
+  const pi = pool[Math.floor(rng() * pool.length)]; state.lastPi = pi;
+  const tier = Math.floor(state.n / tune.photosPerTier);
+  const up = tier > state.tier; if (up) { state.tier = tier; state.awkward = 0; }
+  startPhoto(pi, state.n);
+  if (up) { state.ph.speedUp = 1.8; tone(660, 0.12, 'square', 0.15); tone(880, 0.12, 'square', 0.15, 0.12); tone(1320, 0.2, 'square', 0.15, 0.24); }
+}
+function startDaily() {
+  if (dailyLeft() <= 0 && !Ads.available()) { toast('오늘의 사진은 내일 또 찍을 수 있어요'); return; }
+  if (dailyLeft() <= 0) { Ads.rewarded('daily_extra', ok => { scene = 'title'; if (ok) { useDaily(true); toast('오늘의 사진 1번 더!'); } }); return; }
+  useDaily(false);
+  reset(); state.mode = 'daily'; state.trip = 1; state.maxStrikes = 1; state.day = dayKey();
+  seed = state.day * 2654435761 | 0; const pi = Math.floor(rng() * PLACES.length); startPhoto(pi, 2); scene = 'play';
+}
+
+// Each photo is a script: what the photographer says and does, at what time.
+function buildScript(pl, idx, tier, tut, speed) {
+  const ev = []; let t = 0;
+  const cs = tune.countSpeed * speed;
+  const add = e => ev.push(Object.assign({ t }, e));
+  add({ k: 'say', text: pl.open }); add({ k: 'fingers', n: 3 });
+  t = tune.setupTime * Math.max(0.55, speed);
+  const lookDur = tune.lookDur * Math.max(0.7, speed), lookWarn = tune.lookWarn * Math.max(0.75, speed);
+  const ramp = Math.min(state.mode === 'endless' ? 3 : 1.8, (0.6 + 0.2 * Math.min(idx, 4)) * (1 + tune.rampPerTrip * tier)); // endless keeps getting harder
+  let fake, fast, poses, looks;
+  if (tut) { // the first trip teaches one thing a photo: honest, 찰칵 on 둘, a pose change, 잠깐만요, the boss
+    fake = idx === 3; fast = idx === 1 || idx === 4; poses = idx === 2 || idx === 4 ? 1 : 0; looks = idx === 4 ? tune.bossLooks : 0;
+  } else {
+    fake = rng() < tune.fakeCountChance * ramp; fast = rng() < tune.fastShotChance * ramp;
+    poses = rng() < tune.poseChangeChance * ramp ? 1 + (rng() < Math.max(0, ramp - 1) * 0.8 ? 1 : 0) + (rng() < Math.max(0, ramp - 2) * 0.6 ? 1 : 0) : 0; // later on, a second and a third change
+    looks = (rng() < tune.lookAroundRate * ramp ? 1 : 0) + (pl.boss ? tune.bossLooks : 0);
+  }
+  if (pl.extra === 'jump') poses = 0; // the jump is this place's change
+  // twists: one in a while, never in the first trip. Each place only gets the ones that fit it.
+  const fits = { again: true, late: !pl.seated && pl.extra !== 'tip' && !pl.frame, walk: !pl.pan && !pl.frame, wide: !pl.frame && !pl.squeeze, blink: !pl.extra };
+  const twist = tut || rng() >= tune.twistChance * Math.min(1.5, ramp) ? null : (() => { const ok = Object.keys(fits).filter(k => fits[k]); return ok[Math.floor(rng() * ok.length)]; })();
+  const beats = [];
+  if (fake) beats.push({ say: '하나!', n: 2 }, { say: '둘…', n: 1 }, { wait: true });
+  const real = beats.length;
+  if (fast) beats.push({ say: '셋에 찍을게요~', n: 3 }, { say: '하나!', n: 2 }, { say: '둘—', n: 1, shot: true });
+  else beats.push({ say: '하나!', n: 2 }, { say: '둘!', n: 1 }, { say: pl.id === 'grad' ? '셋! 던져!' : pl.extra === 'jump' ? '셋! 점프!' : '셋!', n: 0, shot: true });
+  if (twist === 'again') { beats[beats.length - 1].again = true; beats.push({ say: '한 장 더!', n: 3, again2: true }, { say: '하나!', n: 2 }, { say: '둘—', n: 1, shot: true }); } // a second shot right after the first
+  const last = beats.length - 1, slots = {};
+  const put = (i, ins) => (slots[i] = slots[i] || []).push(ins);
+  const rnd = (a, b) => a + Math.floor(rng() * (b - a + 1));
+  for (let i = 0; i < poses; i++) put(tut ? real : rnd(real, last - 1), { pose: true });
+  if (pl.wind) put(real, { wind: true });
+  if (pl.squeeze) put(real, { squeeze: true });
+  if (twist === 'late' || twist === 'walk') put(rnd(real, Math.max(real, last - 1 - (twist === 'again' ? 3 : 0))), { [twist]: true });
+  if (twist === 'wide' || twist === 'blink') put(real, { [twist]: true });
+  for (let i = 0; i < looks; i++) put(i === 0 && pl.boss ? 0 : rnd(0, last - 1), { look: true });
+  for (let i = 0; i < beats.length; i++) {
+    const b = beats[i];
+    if (b.wait) {
+      add({ k: 'say', text: '잠깐만요!' }); add({ k: 'look', who: 'cam', warn: lookWarn, dur: lookDur + 0.3 });
+      t += lookWarn + lookDur + 0.5; add({ k: 'say', text: '다시 갈게요~' }); add({ k: 'fingers', n: 3 }); t += cs; continue;
+    }
+    add({ k: 'say', text: b.say, count: true }); add({ k: 'fingers', n: b.n });
+    if (b.shot) {
+      const st = t + (fast ? 0.06 : 0.12);
+      ev.push({ t: Math.max(t - cs * 0.9, st - tune.cueLead), k: 'cue' });
+      if (pl.extra === 'jump' && !b.again) ev.push({ t: st - 0.3, k: 'jump' });
+      ev.push({ t: st, k: 'shutter', again: b.again });
+      if (b.again) { t = st + 0.7; continue; }
+      break;
+    }
+    t += cs;
+    for (const ins of slots[i] || []) {
+      if (ins.pose) { add({ k: 'pose' }); t += 0.75; }
+      if (ins.wind) { add({ k: 'wind' }); t += 1.2; }
+      if (ins.squeeze) { add({ k: 'squeeze' }); t += 1.0; }
+      if (ins.late) { add({ k: 'late' }); t += 0.8; }
+      if (ins.walk) { add({ k: 'walk', dx: (rng() < 0.5 ? -1 : 1) * tune.walkShift }); t += 1.0; }
+      if (ins.wide) { add({ k: 'wide' }); t += 1.2; }
+      if (ins.blink) { add({ k: 'blink' }); t += 1.3; }
+      if (ins.look) { const boss = pl.boss; const w = boss ? lookWarn * 0.7 : lookWarn; add({ k: 'look', who: boss ? 'boss' : 'cam', warn: w, dur: lookDur }); t += w + lookDur + 0.25; }
+    }
+  }
+  return ev.sort((a, b) => a.t - b.t);
+}
+const FRAME_WIDE = { x: 30, y: 300, w: 660, h: 495 };
+function frameFor(pl, t, ph) { // where the photo frame is at time t
+  let f = pl.frame || FRAME_DEF;
+  if (ph && ph.wideK > 0) f = { x: lerp(f.x, FRAME_WIDE.x, ph.wideK), y: lerp(f.y, FRAME_WIDE.y, ph.wideK), w: lerp(f.w, FRAME_WIDE.w, ph.wideK), h: lerp(f.h, FRAME_WIDE.h, ph.wideK) };
+  let x = f.x + (ph ? ph.shiftX : 0), y = f.y;
+  if (pl.pan) x = (W - f.w) / 2 + Math.sin(t * tune.panSpeed) * tune.panRange;
+  if (pl.shake) { x += Math.sin(t * 9.1) * tune.shakeAmt * 0.5 + Math.sin(t * 3.3) * tune.shakeAmt * 0.6; y += Math.sin(t * 7.7) * tune.shakeAmt * 0.3; }
+  return { x, y, w: f.w, h: f.h };
+}
+function startPhoto(pi, num) {
+  const pl = PLACES[pi];
+  state.idx = num; state.pi = pi;
+  const tut = state.mode === 'trip' && state.trip === 0;
+  const tier = state.mode === 'endless' ? state.tier : state.trip;
+  const speed = state.mode === 'endless' ? Math.max(tune.endlessMinSpeed, 1 - state.tier * tune.endlessSpeedUp) : Math.max(0.65, 1 - state.trip * tune.rampPerTrip * 0.4);
+  const sp = tut && num === 0 ? pl.startPose : POSES[Math.floor(rng() * POSES.length)]; // the opening pose changes every photo, so a place is never learned by heart
+  const members = makeMembers(pl, tut ? 0 : 1, num, sp);
+  album.lastPi = pi; store.set('album', album);
+  const mid = (pl.band[0] + pl.band[1]) / 2;
+  const script = buildScript(pl, num, tier, tut, speed);
+  Object.assign(FRAME, frameFor(pl, 0));
+  state.ph = { pl, idx: num, t: 0, ei: 0, script, members, phase: 'live', pt: 0, speed,
+    hadFake: script.some(e => e.text === '잠깐만요!'),
+    player: playerFig({ x: 44, y: pl.extra === 'tip' ? 650 : mid + 10, s: scaleAt(mid + 10), face: 'grin', moveT: 0, poseT: 0, airT: 99, walk: 0, freezeFx: 0 }),
+    say: null, callout: null, fingers: 3, cue: false, look: null, susp: 0, coverT: 0, wind: null, caps: [], img: null, capturePending: false, result: null, banner: 2.6, shake: 0, speedUp: 0, shiftX: 0, shiftTo: 0, wideK: 0, wideOn: false, blink: null, flashT: 0, twist: script.find(e => ['late', 'walk', 'wide', 'blink'].includes(e.k) || e.again) };
+  CAM.x = 98;
+  state.ph.player.s = scaleAt(state.ph.player.y);
+  state.ph.bonus = pickBonus(pl, tut);
+  state.ph.dress = tut ? null : dressOf(pl);
+}
+const groupPose = ph => { const n = {}; ph.members.forEach(m => n[m.pose] = (n[m.pose] || 0) + 1); return Object.keys(n).sort((a, b) => n[b] - n[a])[0]; };
+const prot = ph => ph.members.find(m => m.prot);
+const headY = m => m.y - (119 - (m.seated ? 34 : 0) + (m.tip ? 7 : 0)) * m.s - (m.lift || 0);
+const inFrame = p => p.x > FRAME.x + 12 && p.x < FRAME.x + FRAME.w - 12;
+function covering(ph) {
+  const p = ph.player, pr = prot(ph);
+  if (!pr || !inFrame(p) || ph.pl.seated) return false;
+  return p.y > pr.y + 8 && Math.abs(p.x - pr.x) < 25 * pr.s;
+}
+function occluded(ph) {
+  const p = ph.player;
+  if (ph.pl.seated) return false;
+  return ph.members.some(m => m.y > p.y + 8 && Math.abs(m.x - p.x) < 20 * m.s && headY(m) < headY(p) + 30 * m.s);
+}
+function seenBy(ph) {
+  const L = ph.look; if (!L || L.t < L.warn) return null;
+  const u = clamp((L.t - L.warn) / L.dur, 0, 1);
+  if (L.who === 'boss') { const b = ph.members.find(m => m.boss); return { eye: { x: b.x, y: headY(b) }, a: lerp(Math.PI * 1.02, Math.PI * 1.98, u), half: 0.34 }; }
+  const eye = camEye();
+  const a0 = Math.atan2(500 - eye.y, FRAME.x + 30 - eye.x), a1 = Math.atan2(500 - eye.y, FRAME.x + FRAME.w - 30 - eye.x);
+  return { eye, a: lerp(a0, a1, u), half: tune.gazeHalfAngle };
+}
+function fire(e) {
+  const ph = state.ph;
+  if (e.k === 'say') { ph.say = { text: e.text, t: ph.t }; if (e.count) { sfxCount(); ph.counted = true; } speak(e.text); }
+  else if (e.k === 'fingers') ph.fingers = e.n;
+  else if (e.k === 'cue') { ph.cue = true; sfxCue(); if (ph.blink && ph.blink.cueT == null) { ph.blink.cueT = ph.t; ph.members.forEach(m => { m.face = m.face0 || 'grin'; }); } }
+  else if (e.k === 'shutter') shutter(e);
+  else if (e.k === 'late') { // a latecomer runs in and stands right in front of you
+    const pl = ph.pl, p = ph.player, look = CROWDS[pl.crowd || 'tour'] || CROWDS.tour;
+    const m = person(Object.assign(look(), { face: 'grin' })); m.x = m.hx = W + 40; m.tx = p.x; m.y = clamp(p.y + 16, pl.band[0], pl.band[1] + 18); m.s = scaleAt(m.y); m.pose = groupPose(ph); m.chase = tune.lateChase; m.late = true;
+    ph.members.push(m); ph.callout = { m, text: '잠깐만요, 저도요~!', t: ph.t }; speak('잠깐만요 저도요', 1.3); noise(0.4, 0.15, 800);
+  } else if (e.k === 'walk') { ph.shiftTo = clamp(e.dx, -tune.walkShift, tune.walkShift); ph.say = { text: '조금 옆에서 찍을게요~', t: ph.t }; speak('조금 옆에서 찍을게요'); }
+  else if (e.k === 'wide') {
+    ph.wideOn = true; ph.say = { text: '가로로 찍을게요~ 넓게 서세요!', t: ph.t }; speak('가로로 찍을게요');
+    const cx = W / 2; ph.members.forEach(m => { m.tx = clamp(cx + (m.x - cx) * 1.25, 50, W - 50); });
+  } else if (e.k === 'blink') {
+    ph.blink = { openT: null, cueT: null }; ph.say = { text: '눈 감으세요~ 셋에 뜨세요!', t: ph.t }; speak('눈 감으세요 셋에 뜨세요');
+    ph.members.forEach(m => { m.face0 = m.face; m.face = 'closed'; });
+  }
+  else if (e.k === 'look') {
+    ph.look = { who: e.who, t: 0, warn: e.warn, dur: e.dur };
+    if (e.who === 'boss') { const b = ph.members.find(m => m.boss); ph.callout = { m: b, text: ph.pl.bossLine, t: ph.t }; speak(ph.pl.bossLine.replace(/[~?]/g, ''), 0.8); }
+    else ph.say = { text: '어디 보자…', t: ph.t };
+  } else if (e.k === 'pose') {
+    const cur = groupPose(ph); const opts = POSES.filter(p => p !== cur); const np = opts[Math.floor(rng() * opts.length)];
+    const callers = ph.members.filter(m => !m.boss); const who = callers[Math.floor(rng() * callers.length)];
+    ph.callout = { m: who, text: CALL[np], t: ph.t }; speak(CALL[np], 1.4); sfxPose();
+    ph.members.forEach(m => { m.nextPose = np; m.poseDelay = 0.12 + rng() * 0.45; });
+    events.push({ type: 'pose', pose: np });
+  } else if (e.k === 'wind') {
+    ph.wind = { t: 0 };
+    const xs = ph.members.map(m => m.x), k = 1 + Math.floor(rng() * 2);
+    ph.members.forEach((m, i) => { m.tx = xs[(i + k) % xs.length]; });
+    const who = ph.members[Math.floor(rng() * ph.members.length)];
+    ph.callout = { m: who, text: '앗, 바람이다!', t: ph.t }; noise(1.0, 0.25, 300);
+  } else if (e.k === 'squeeze') {
+    ph.say = { text: '더 붙으세요~!', t: ph.t }; speak('더 붙으세요');
+    const cx = fcx(); ph.members.forEach(m => { m.tx = lerp(m.x, cx, tune.squeezeAmt); });
+  } else if (e.k === 'jump') {
+    ph.jumpT = 0; ph.members.forEach(m => { m.pose = 'up'; m.nextPose = null; });
+    ph.members.filter(m => m.acc.includes('mortar')).forEach(m => { m.capGone = true; ph.caps.push({ x: m.x, y: headY(m) - 20, vx: (rng() - 0.5) * 160, vy: -620 - rng() * 120, r: rng() * 6, vr: (rng() - 0.5) * 10 }); });
+  }
+}
+const COMFORT = ['괜찮아요, 사진은 또 찍으면 돼요', '사진사도 웃고 있어요', '다음 사진이 기다려요', '들킨 것도 추억이에요'];
+function bust(reason) {
+  const ph = state.ph; if (ph.phase !== 'live') return;
+  ph.phase = 'caught'; ph.pt = 0; ph.capturePending = true; ph.shake = 0.45;
+  ph.result = { busted: true, reason, score: 0, presence: 0, natural: 0, head: { x: ph.player.x, y: headY(ph.player) }, fr: Object.assign({}, FRAME), comfort: COMFORT[stats.photos % COMFORT.length] };
+  state.strikes++; sfxCaught(); speak('어 누구세요', 0.9); buzz([60, 40, 90]);
+  ph.say = { text: '어? 누구세요?!', t: ph.t };
+  stats.photos++; saveStats();
+  events.push({ type: 'bust', reason, place: ph.pl.id });
+}
+function shutter(e = {}) {
+  const ph = state.ph, p = ph.player, pl = ph.pl; if (ph.phase !== 'live') return;
+  const air = p.airT < tune.jumpTime;
+  const moving = (p.moveT > 0 || p.poseT > 0 || air) && !(pl.extra === 'jump' && air);
+  const head = { x: p.x, y: headY(p) };
+  sfxShutter(); buzz(25);
+  if (inFrame(p) && moving) { bust(e.again ? '첫 장에서 움직였어요' : '사진이 흔들렸다! 움직였어요'); return; }
+  if (covering(ph)) { bust('주인공 얼굴을 가렸어요'); return; }
+  if (e.again) { ph.flashT = 0.35; ph.cue = false; return; } // the first of two: only a flash, the second one counts
+  let presence = 0, natural = 1, note = '';
+  if (inFrame(p)) {
+    const c = clamp(1 - Math.abs(p.x - fcx()) / (FRAME.w / 2), 0, 1);
+    const d = clamp((p.y - pl.band[0]) / (pl.band[1] - pl.band[0]), 0, 1);
+    presence = 100 * (0.07 + 0.93 * Math.pow(c, tune.centerBonus)) * (0.8 + 0.2 * d);
+    if (occluded(ph)) { presence *= 0.4; note = '앞사람에 가려졌어요'; }
+    if (pl.extra === 'tip' && p.y < 612 && !p.tip) { presence *= 0.35; note = '뒷줄인데 까치발을 안 했어요'; }
+    const gp = pl.extra === 'jump' ? 'up' : groupPose(ph);
+    const ok = pl.extra === 'jump' ? air : p.pose === gp;
+    if (!ok) {
+      natural = tune.mismatchNatural; state.awkward++;
+      note = pl.extra === 'jump' ? '혼자 땅에 붙어 있었어요' : `다들 ${POSE_NAME[gp]}인데 나만 ${POSE_NAME[p.pose]}`;
+      if (state.awkward >= tune.awkwardLimit) { bust('어색함 폭발! 포즈가 계속 달라요'); return; }
+    }
+    if (ph.blink && natural === 1) { // 셋에 눈 뜨기: not before the red light, not never
+      const b = ph.blink, shut = b.openT == null, early = !shut && (b.cueT == null || b.openT < b.cueT - 0.12);
+      if (shut || early) { natural = tune.mismatchNatural; state.awkward++; note = shut ? '혼자 눈 감고 찍혔어요' : '혼자 먼저 눈 떴어요'; if (state.awkward >= tune.awkwardLimit) { bust('어색함 폭발! 혼자 눈이 달라요'); return; } }
+    }
+  } else note = '사진에 안 들어갔어요';
+  presence = Math.round(presence);
+  const score = Math.round(presence * natural);
+  ph.result = { busted: false, presence, natural: Math.round(natural * 100), score, note, head, out: !inFrame(p), fr: Object.assign({}, FRAME) };
+  const fit = ph.dress && !ph.result.out && score > 0 ? dressFit(pl) : 0;
+  if (fit) { ph.result.dress = fit * tune.dressPoints; ph.result.score += ph.result.dress; }
+  if (ph.bonus && !ph.result.out && score > 0 && ph.bonus.test(ph)) { ph.result.bonus = ph.bonus.text; ph.result.score += tune.bonusPoints; stats.bonus = (stats.bonus || 0) + 1; tone(1320, 0.1, 'triangle', 0.15, 0.25); tone(1760, 0.16, 'triangle', 0.13, 0.35); }
+  ph.phase = 'flash'; ph.pt = 0; ph.capturePending = true;
+  state.total += ph.result.score; state.score = state.total;
+  events.push({ type: 'shutter', score, presence, place: pl.id });
+  if (score >= 40) sfxLaugh();
+  recordShot(ph);
+}
+// Small bonus missions inside a photo: shown in a corner, worth extra points, never required.
+const BONUS = [
+  { id: 'edge', text: '맨 끝자리에서 찍히기', test: ph => Math.min(ph.player.x - FRAME.x, FRAME.x + FRAME.w - ph.player.x) < 80 },
+  { id: 'next', text: '주인공 바로 옆에 서기', test: ph => { const pr = prot(ph); return pr && Math.abs(ph.player.x - pr.x) < 62; } },
+  { id: 'front', text: '맨 앞줄에서 찍히기', test: ph => ph.player.y > ph.pl.band[1] - 14 },
+  { id: 'center', text: '존재감 90% 넘기기', test: ph => ph.result.presence >= 90 },
+  { id: 'early', text: '"하나!" 전에 자리 잡고 안 움직이기', test: ph => !ph.movedAfterCount },
+];
+function pickBonus(pl, tut) {
+  if (tut || state.mode === 'daily' || rng() >= tune.bonusChance) return null;
+  const ok = BONUS.filter(b => !(b.id === 'front' && pl.seated));
+  return ok[Math.floor(rng() * ok.length)];
+}
+function recordShot(ph) { // stats, customisation and today's to-dos
+  const r = ph.result; stats.photos++;
+  progress('shots');
+  if (!r.out && r.score > 0) {
+    stats.success++; stats.placeOk[ph.pl.id] = (stats.placeOk[ph.pl.id] || 0) + 1;
+    if (r.presence >= 80) progress('pres80');
+    if (ph.player.pose === 'heart' && ph.pl.extra !== 'jump') progress('heart');
+    if (ph.hadFake) progress('fake');
+    progress('place', 1, { place: ph.pl.name });
+    if (ph.pl.id === 'bbq') progress('boss');
+    if (state.mode === 'endless') progress('endless', state.n + 1);
+  }
+  if (state.mode === 'daily') progress('daily');
+  saveStats(); checkUnlocks();
+}
+function setPose(k) { const p = state.ph.player; if (p.pose !== k) { p.pose = k; p.poseT = 0.3; sfxPose(); buzz(8); } }
+function extraAct() {
+  const ph = state.ph, p = ph.player; if (ph.phase !== 'live') return;
+  if (ph.blink && ph.blink.openT == null) { ph.blink.openT = ph.t; tone(990, 0.06, 'sine', 0.12); buzz(8); return; } // eyes open; not a move
+  if (ph.pl.extra === 'jump' && p.airT >= tune.jumpTime) { p.airT = 0; tone(440, 0.12, 'triangle', 0.15); tone(660, 0.1, 'triangle', 0.12, 0.05); buzz(12); }
+  else if (ph.pl.extra === 'tip') { p.tip = !p.tip; p.poseT = 0.25; tone(p.tip ? 700 : 500, 0.07, 'triangle', 0.12); buzz(8); }
+}
+function updatePhoto(dt) {
+  const ph = state.ph, p = ph.player, pl = ph.pl;
+  ph.t += dt; ph.banner -= dt; ph.shake = Math.max(0, ph.shake - dt); ph.speedUp = Math.max(0, ph.speedUp - dt);
+  ph.members.forEach(m => {
+    m.breath += dt;
+    if (m.nextPose && (m.poseDelay -= dt) <= 0) { m.pose = m.nextPose; m.nextPose = null; }
+    if (m.tx != null && Math.abs(m.tx - m.x) > 0.5) m.x = lerp(m.x, m.tx, Math.min(1, dt * 3.2));
+    m.look = 0;
+  });
+  if (ph.jumpT != null) { ph.jumpT += dt; const u = ph.jumpT / tune.jumpTime; ph.members.forEach((m, i) => { m.lift = u < 1 ? Math.sin(Math.PI * clamp(u - i * 0.015, 0, 1)) * tune.jumpHeight * 0.9 : 0; }); }
+  ph.caps.forEach(c => { c.vy += 900 * dt; c.x += c.vx * dt; c.y += c.vy * dt; c.r += c.vr * dt; });
+  if (ph.wind) { ph.wind.t += dt; if (ph.wind.t > 1.6) ph.wind = null; }
+  p.freezeFx = Math.max(0, p.freezeFx - dt);
+  if (ph.phase === 'live') {
+    ph.shiftX = lerp(ph.shiftX, ph.shiftTo, Math.min(1, dt * 3)); CAM.x = 98 + ph.shiftX * 0.8;
+    if (ph.wideOn) ph.wideK = Math.min(1, ph.wideK + dt / 0.6);
+    ph.flashT = Math.max(0, ph.flashT - dt);
+    ph.members.forEach(m => { if (m.chase > 0) { m.chase -= dt; m.tx = p.x + (m.x > p.x ? 6 : -6); } });
+    Object.assign(FRAME, frameFor(pl, ph.t, ph));
+    while (ph.ei < ph.script.length && ph.script[ph.ei].t <= ph.t && ph.phase === 'live') fire(ph.script[ph.ei++]);
+    if (ph.phase !== 'live') return;
+    let dx = 0, dy = 0;
+    if (down.has('ArrowLeft')) dx -= 1; if (down.has('ArrowRight')) dx += 1;
+    if (down.has('ArrowUp')) dy -= 1; if (down.has('ArrowDown')) dy += 1;
+    if (ptr.drag) { // trackpad: the target is where the finger has dragged the character to
+      const tx = clamp(ptr.sx + (ptr.x - ptr.px) * tune.dragGain, 20, W - 20), ty = clamp(ptr.sy + (ptr.y - ptr.py) * tune.dragGain * 0.6, pl.band[0], pl.band[1]);
+      const ddx = tx - p.x, ddy = ty - p.y, d = Math.hypot(ddx, ddy); if (d > 4) { dx = ddx / d; dy = ddy / d; }
+    }
+    for (let i = 1; i <= 4; i++) if (pressed('Digit' + i) || pressed('Numpad' + i)) setPose(POSES[i - 1]);
+    if (pressed('Space')) extraAct();
+    const ox = p.x, oy = p.y;
+    if (dx || dy) { const n = Math.hypot(dx, dy); p.x = clamp(p.x + dx / n * tune.walkSpeed * dt, 20, W - 20); p.y = clamp(p.y + dy / n * tune.walkSpeed * 0.55 * dt, pl.band[0], pl.band[1]); }
+    p.s = scaleAt(p.y);
+    if (Math.abs(p.x - ox) + Math.abs(p.y - oy) > 0.01) { if (ph.counted) ph.movedAfterCount = true; p.moveT = 0.1; p.walk += dt; p.wasMoving = true; }
+    else { p.walk = 0; if (p.wasMoving && p.moveT - dt <= 0) { p.wasMoving = false; p.freezeFx = 0.35; tone(1180, 0.05, 'sine', 0.08); } }
+    p.moveT -= dt; p.poseT -= dt; p.airT += dt;
+    p.lift = p.airT < tune.jumpTime ? Math.sin(Math.PI * p.airT / tune.jumpTime) * tune.jumpHeight : 0;
+    p.face = ph.blink && ph.blink.openT == null ? 'closed' : ph.susp > 0.3 || ph.coverT > 0.2 ? 'worry' : 'grin';
+    const moving = p.moveT > 0 || p.poseT > 0 || p.airT < tune.jumpTime;
+    if (ph.look) {
+      ph.look.t += dt;
+      const g = seenBy(ph);
+      if (ph.look.who === 'boss') { const b = ph.members.find(m => m.boss); b.look = g ? Math.cos(g.a) * 4 : 0; }
+      let seen = false;
+      if (g && (ph.look.who === 'boss' || inFrame(p) || p.x > FRAME.x - 10)) {
+        const hy = headY(p), a = Math.atan2(hy - g.eye.y, p.x - g.eye.x);
+        seen = Math.abs(angDiff(a, g.a)) < g.half + 0.06;
+      }
+      if (seen && moving) ph.susp += dt / tune.gazeGrace; else ph.susp = Math.max(0, ph.susp - dt * 1.5);
+      if (ph.susp >= 1) { bust(ph.look.who === 'boss' ? `${ph.pl.bossName} 눈에 띄었어요` : '움직이다 들켰어요'); return; }
+      if (ph.look.t > ph.look.warn + ph.look.dur) { ph.look = null; ph.susp = 0; }
+    } else ph.susp = Math.max(0, ph.susp - dt * 1.5);
+    const shuffling = ph.members.some(m => m.tx != null && Math.abs(m.tx - m.x) > 2); // the group slid under you: not your fault yet
+    if (covering(ph) && !shuffling) { ph.coverT += dt; if (ph.coverT > tune.coverGrace) { bust('주인공 얼굴을 가렸어요'); return; } }
+    else ph.coverT = Math.max(0, ph.coverT - dt * 2);
+  } else if (ph.phase === 'flash') {
+    ph.pt += dt; if (ph.pt > tune.freezeShow + 0.2) { ph.phase = 'polaroid'; ph.pt = 0; }
+  } else if (ph.phase === 'caught') {
+    ph.pt += dt; if (ph.pt > 1.0) { ph.phase = 'polaroid'; ph.pt = 0; }
+  } else if (ph.phase === 'polaroid') {
+    ph.pt += dt;
+    if (ph.pt > 0.6 && (pressed('Enter') || pressed('Space') || tapped())) nextPhoto();
+  }
+}
+function nextPhoto() {
+  const ph = state.ph;
+  state.photos.push({ img: ph.img, result: ph.result, place: ph.pl.name, ghosts: ph.ghosts, dress: ph.dress });
+  if (state.mode === 'daily') {
+    if (!ph.result.busted) boardSubmit('daily', ph.result.score);
+    const recs = store.get('daily.' + state.day, []); recs.push({ x: ph.player.x, y: ph.player.y, pose: ph.player.pose, score: ph.result.score }); store.set('daily.' + state.day, recs.slice(-20));
+    scene = 'title'; return;
+  }
+  if (state.strikes >= state.maxStrikes) { scene = 'over'; return; }
+  if (state.mode === 'endless') { state.n++; nextEndless(); return; }
+  if (ph.idx >= 4) { if (state.strikes === 0) progress('clean'); maybeInterstitial('trip_end', () => { scene = 'results'; }); return; }
+  startPhoto(state.order[ph.idx + 1], ph.idx + 1);
+}
+if (!ShareOut.isNative()) Ads.provider = (type, placement, done) => { state.ad = { type, placement, label: Ads.placements[placement].label, t: 0, done }; scene = 'ad'; }; // browser: the stand-in screen; the app: admob.js (or none when ads are off)
+addEventListener('adstart', () => { if (audio) audio.suspend(); }); addEventListener('adend', () => { if (audio && !muted) audio.resume(); });
+function capture(ph) {
+  const fr = (ph.result && ph.result.fr) || FRAME;
+  const pc = document.createElement('canvas'); pc.width = fr.w; pc.height = fr.h;
+  pc.getContext('2d').drawImage(canvas, fr.x * RATIO, fr.y * RATIO, fr.w * RATIO, fr.h * RATIO, 0, 0, fr.w, fr.h);
+  ph.img = pc; ph.capturePending = false;
+  if (state.mode === 'daily' && !ph.ghosts) ph.ghosts = makeGhosts(ph);
+  if (ph.result && !ph.result.busted && !ph.result.out) addToBook(ph);
+}
+function makeGhosts(ph) { // 오늘의 사진: only your own earlier tries today, faint (no server, so no one else's)
+  const recs = store.get('daily.' + state.day, []), shown = recs.slice(-tune.ghostTries);
+  const mine = shown.map(q => playerFig({ x: q.x, y: q.y, s: scaleAt(q.y), pose: q.pose, alpha: 0.3 }));
+  const best = Math.max(ph.result.busted ? 0 : ph.result.score, ...recs.map(q => q.score || 0));
+  return { list: [], mine, tryN: recs.length + 1, best };
+}
+
+function drawWorld(ph) {
+  drawBG(ph.pl, ph.t);
+  const ents = ph.members.slice(); ents.push(ph.player);
+  ents.sort((a, b) => a.y - b.y).forEach(m => {
+    if (m.capGone) { m.acc = m.acc.filter(a => a !== 'mortar'); m.capGone = false; }
+    drawPerson(m);
+  });
+  if (ph.pl.seated) drawTable(ph.t);
+  ph.caps.forEach(c => { ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.r); ctx.scale(1.3, 1.3); poly([-24, 0, 0, -9, 24, 0, 0, 8]); fs('#232c48', OUT, 1.2); ctx.restore(); });
+  if (ph.wind) {
+    const u = ph.wind.t / 1.6, x = -160 + u * 1050, y = 520 - Math.sin(u * Math.PI) * 180;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(u * 7); checkerMat(-70, -28, 140, 56, '#e63946', '#fff'); ctx.restore();
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 3; for (let i = 0; i < 9; i++) { const sx = ((i * 131 + ph.wind.t * 900) % 900) - 100, sy = 300 + i * 55; ctx.beginPath(); ctx.moveTo(sx, sy); ctx.quadraticCurveTo(sx + 50, sy - 12, sx + 110, sy); ctx.stroke(); }
+  }
+}
+function drawFrameMarks() {
+  const c = ctx, x0 = FRAME.x, y0 = FRAME.y, x1 = FRAME.x + FRAME.w, y1 = FRAME.y + FRAME.h;
+  c.fillStyle = 'rgba(20,14,10,0.34)';
+  c.fillRect(0, 100, Math.max(0, x0), 1000); c.fillRect(x1, 100, Math.max(0, W - x1), 1000);
+  c.fillRect(x0, 100, FRAME.w, Math.max(0, y0 - 100)); c.fillRect(x0, y1, FRAME.w, Math.max(0, 1100 - y1));
+  c.strokeStyle = '#fff'; c.lineWidth = 5; c.lineCap = 'square';
+  const L = 34;
+  [[x0, y0, 1, 1], [x1, y0, -1, 1], [x0, y1, 1, -1], [x1, y1, -1, -1]].forEach(([x, y, sx, sy]) => { c.beginPath(); c.moveTo(x + sx * L, y); c.lineTo(x, y); c.lineTo(x, y + sy * L); c.stroke(); });
+  c.strokeStyle = 'rgba(255,255,255,0.18)'; c.lineWidth = 1.5;
+  for (let i = 1; i < 3; i++) { c.beginPath(); c.moveTo(x0 + FRAME.w * i / 3, y0); c.lineTo(x0 + FRAME.w * i / 3, y1); c.moveTo(x0, y0 + FRAME.h * i / 3); c.lineTo(x1, y0 + FRAME.h * i / 3); c.stroke(); }
+}
+function drawGaze(ph) {
+  const L = ph.look; if (!L) return;
+  const c = ctx;
+  if (L.t < L.warn) {
+    if (L.who === 'boss') { const b = ph.members.find(m => m.boss); text('?', b.x + 30, headY(b) - 30, 40, '#c0392b', 'center', '900'); }
+    return;
+  }
+  const g = seenBy(ph); if (!g) return;
+  const R = 1100;
+  c.beginPath(); c.moveTo(g.eye.x, g.eye.y); c.arc(g.eye.x, g.eye.y, R, g.a - g.half, g.a + g.half); c.closePath();
+  const grd = c.createRadialGradient(g.eye.x, g.eye.y, 10, g.eye.x, g.eye.y, R); grd.addColorStop(0, 'rgba(255,236,120,0.55)'); grd.addColorStop(1, 'rgba(255,236,120,0.08)');
+  c.fillStyle = grd; c.fill(); c.strokeStyle = 'rgba(255,200,40,0.8)'; c.lineWidth = 2; c.stroke();
+}
+function drawHUD(ph) {
+  const c = ctx; ui = [];
+  c.fillStyle = '#fff8ec'; c.fillRect(0, 0, W, 100); c.fillStyle = '#e5d6bd'; c.fillRect(0, 98, W, 3);
+  const title = state.mode === 'daily' ? `오늘의 사진 · ${ph.pl.name}` : ph.pl.name;
+  text(title, 24, 34, 30, '#3a2a20', 'left', '900');
+  let sx = 290;
+  if (state.mode === 'trip') {
+    text(`여행 ${state.trip + 1}`, 24, 76, 20, '#9a7b5f', 'left', '700');
+    for (let i = 0; i < 5; i++) {
+      const x = 106 + i * 32, y = 62; c.save(); c.translate(x + 12, y + 14); c.rotate((i % 2 ? 1 : -1) * 0.06);
+      rrect(-12, -14, 24, 28, 2); fs('#fff', i === state.idx ? '#ff8a3d' : '#cbb79b', i === state.idx ? 3 : 1.5);
+      const r = state.photos[i] && state.photos[i].result;
+      if (r) { c.fillStyle = r.busted ? '#e63946' : r.score >= 40 ? '#2a9d8f' : '#e9c46a'; c.fillRect(-9, -11, 18, 16); if (r.busted) { c.strokeStyle = '#fff'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(-5, -7); c.lineTo(5, 1); c.moveTo(5, -7); c.lineTo(-5, 1); c.stroke(); } }
+      else { c.fillStyle = '#efe6d6'; c.fillRect(-9, -11, 18, 16); }
+      c.restore();
+    }
+  } else if (state.mode === 'endless') {
+    text(`무한 · ${state.n + 1}장째 · 속도 ${state.tier + 1}단계`, 24, 76, 20, '#9a7b5f', 'left', '700'); sx = 330;
+  }
+  if (state.mode === 'endless') {
+    text('목숨', sx, 76, 20, '#9a7b5f', 'left', '700');
+    for (let i = 0; i < state.maxStrikes; i++) { c.save(); c.translate(sx + 64 + i * 26, 78); heartPath(0, 0, 10); fs(i < state.maxStrikes - state.strikes ? '#e63946' : '#efe6d6', '#cbb79b', 1.5); c.restore(); }
+  } else {
+    text('들킴', sx, 76, 20, '#9a7b5f', 'left', '700');
+    for (let i = 0; i < state.maxStrikes; i++) { const x = sx + 54 + i * 26, y = 76; circ(x, y, 10); fs(i < state.strikes ? '#e63946' : '#efe6d6', '#cbb79b', 1.5); if (i < state.strikes) { c.strokeStyle = '#fff'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(x - 4, y - 4); c.lineTo(x + 4, y + 4); c.moveTo(x + 4, y - 4); c.lineTo(x - 4, y + 4); c.stroke(); } }
+  }
+  const ax = sx + 54 + state.maxStrikes * 26 + 14;
+  text('어색', ax, 76, 20, '#9a7b5f', 'left', '700');
+  for (let i = 0; i < tune.awkwardLimit; i++) { const x = ax + 54 + i * 20, y = 78; c.beginPath(); c.moveTo(x, y - 11); c.quadraticCurveTo(x + 8, y, x, y + 6); c.quadraticCurveTo(x - 8, y, x, y - 11); fs(i < state.awkward ? '#5ec2e8' : '#efe6d6', '#cbb79b', 1.5); }
+  iconButtons();
+}
+function iconButtons(withPause = true) {
+  const c = ctx;
+  if (withPause) {
+    rrect(598, 14, 48, 44, 10); fs('#fff', '#cbb79b', 2); c.fillStyle = '#5a4636'; c.fillRect(612, 24, 7, 24); c.fillRect(625, 24, 7, 24);
+    ui.push({ x: 598, y: 14, w: 48, h: 44, act: () => { if (scene === 'play') scene = 'pause'; else if (scene === 'pause') scene = 'play'; } });
+  }
+  rrect(656, 14, 48, 44, 10); fs('#fff', '#cbb79b', 2);
+  poly([668, 30, 676, 30, 686, 22, 686, 50, 676, 42, 668, 42]); fs('#5a4636', null);
+  c.strokeStyle = muted ? '#e63946' : '#5a4636'; c.lineWidth = 2.5; c.beginPath();
+  if (muted) { c.moveTo(690, 28); c.lineTo(700, 44); c.moveTo(700, 28); c.lineTo(690, 44); } else { c.arc(686, 36, 9, -0.9, 0.9); c.moveTo(693, 28); c.arc(686, 36, 14, -0.9, 0.9); }
+  c.stroke();
+  ui.push({ x: 656, y: 14, w: 48, h: 44, act: () => setMuted(!muted) });
+}
+function drawButtons(ph) {
+  const c = ctx; c.fillStyle = '#fff8ec'; c.fillRect(0, 1100, W, 180); c.fillStyle = '#e5d6bd'; c.fillRect(0, 1098, W, 3);
+  POSES.forEach((k, i) => {
+    const x = 14 + i * 175, y = 1112, w = 166, h = 154, on = ph.player.pose === k;
+    rrect(x, y, w, h, 18); fs(on ? '#ffe3c4' : '#fff', on ? '#ff8a3d' : '#d9c7ab', on ? 4 : 2);
+    drawPerson(playerFig({ x: x + 52, y: y + 136, s: 0.6, pose: k, face: 'grin' }));
+    text(POSE_NAME[k], x + 122, y + 64, 28, '#3a2a20', 'center', '900');
+    text(String(i + 1), x + 122, y + 106, 20, '#9a7b5f', 'center', '700');
+    ui.push({ x, y, w, h, act: () => { if (state.ph.phase === 'live') setPose(k); else if (state.ph.phase === 'polaroid' && state.ph.pt > 0.6) nextPhoto(); } });
+  });
+  if (ph.blink && ph.blink.openT == null && ph.phase === 'live') {
+    const x = 534, y = 958, w = 170, h = 74, lit = ph.cue;
+    rrect(x, y, w, h, 18); fs(lit ? '#ffe3c4' : '#fff', lit ? '#e63946' : '#d9c7ab', lit ? 4 : 2.5);
+    text('눈 뜨기', x + 98, y + 30, 26, '#3a2a20', 'center', '900'); text('Space', x + 98, y + 58, 18, '#9a7b5f', 'center', '700');
+    ell(x + 32, y + 38, 16, 10); fs('#fff', OUT, 2); circ(x + 32, y + 38, 5); fs('#3a2a20', null);
+    ui.push({ x, y, w, h, act: extraAct });
+  } else if (ph.pl.extra) {
+    const x = 534, y = 958, w = 170, h = 74, on = ph.pl.extra === 'tip' && ph.player.tip;
+    rrect(x, y, w, h, 18); fs(on ? '#ffe3c4' : '#fff', on ? '#ff8a3d' : '#d9c7ab', on ? 4 : 2.5);
+    const label = ph.pl.extra === 'jump' ? '점프' : '까치발';
+    text(label, x + 98, y + 30, 28, '#3a2a20', 'center', '900'); text('Space', x + 98, y + 58, 18, '#9a7b5f', 'center', '700');
+    c.save(); c.translate(x + 30, y + 40); c.fillStyle = '#ff8a3d';
+    if (ph.pl.extra === 'jump') { poly([0, -20, 14, -2, 5, -2, 5, 16, -5, 16, -5, -2, -14, -2]); c.fill(); }
+    else { ell(0, 8, 13, 7); c.fill(); poly([-6, 4, 6, 4, 3, -18, -3, -18]); c.fill(); }
+    c.restore();
+    ui.push({ x, y, w, h, act: extraAct });
+  }
+}
+function drawHint(ph) {
+  let s = ph.pl.rule, col = '#3a2a20', bg = 'rgba(255,248,236,0.94)';
+  const tut = state.mode === 'trip' && state.trip === 0;
+  if (tut && ph.idx === 1 && ph.t > tune.setupTime - 0.6) s = '빨간 불이 깜빡이면 진짜 찍어요!';
+  if (tut && ph.idx === 3 && ph.t > tune.setupTime - 0.6 && !ph.look) s = '사진사가 둘러볼 땐 움직이면 들켜요';
+  if (ph.look && ph.look.t >= ph.look.warn) { s = '움직이지 마세요!'; col = '#fff'; bg = 'rgba(192,57,43,0.92)'; }
+  else if (ph.look) { s = ph.look.who === 'boss' ? `${ph.pl.bossName}이 고개를 들어요…` : '사진사가 카메라를 내려요…'; col = '#fff'; bg = 'rgba(214,120,30,0.92)'; }
+  if (ph.blink && ph.blink.openT == null && !ph.look) { s = ph.cue ? '지금! 눈 뜨기 (Space)' : '빨간 불이 켜지면 눈 뜨기'; col = ph.cue ? '#fff' : col; bg = ph.cue ? 'rgba(192,57,43,0.92)' : bg; }
+  const late = ph.members.find(m => m.late);
+  if (late && Math.abs(late.x - ph.player.x) < 26 && late.y > ph.player.y && occluded(ph) && !ph.look) { s = '지각생이 앞을 가려요! 옆으로 비켜요'; col = '#fff'; bg = 'rgba(214,120,30,0.92)'; }
+  if (ph.coverT > 0) { s = '주인공 얼굴을 가리고 있어요!'; col = '#fff'; bg = 'rgba(192,57,43,0.92)'; }
+  else if (!inFrame(ph.player) && (ph.pl.pan || ph.pl.shake) && ph.player.x > 60 && ph.t > 1) { s = '사진 밖이에요! 따라가세요'; col = '#fff'; bg = 'rgba(214,120,30,0.92)'; }
+  const w = textW(s, 22, '700') + 36;
+  rrect(W / 2 - w / 2, 1046, w, 42, 21); fs(bg, null); text(s, W / 2, 1068, 22, col, 'center', '700');
+  const cy = ph.banner > 0 ? 212 : 110; // chips sit under the photo's intro card while it shows
+  if (ph.dress && ph.phase === 'live') { const n = dressFit(ph.pl), b = `드레스 코드 · ${ph.dress[0]}` + (n ? ` +${n * tune.dressPoints}` : ''), bw = textW(b, 18, '900') + 28; rrect(12, cy, bw, 34, 17); fs(n ? 'rgba(255,138,61,0.95)' : 'rgba(58,42,32,0.75)', null); text(b, 12 + bw / 2, cy + 17, 18, '#fff', 'center', '900'); }
+  if (ph.bonus && ph.phase === 'live') { const b = '보너스 · ' + ph.bonus.text, bw = textW(b, 18, '900') + 28; rrect(W - bw - 12, cy, bw, 34, 17); fs('rgba(42,157,143,0.92)', null); text(b, W - bw / 2 - 12, cy + 17, 18, '#fff', 'center', '900'); }
+}
+function drawPolaroid(ph, cx, cy, k, rot, opts = {}) {
+  const c = ctx; c.save(); c.translate(cx, cy); c.rotate(rot); c.scale(k, k);
+  c.fillStyle = 'rgba(0,0,0,0.25)'; rrect(-226, -337, 460, 690, 6); c.fill();
+  rrect(-230, -345, 460, 690, 6); fs('#fffdf8', '#d8cfc0', 2);
+  const px = -210, py = -325, pw = 420, ph2 = 560;
+  if (ph.img) c.drawImage(ph.img, px, py, pw, ph2); else { c.fillStyle = '#ddd'; c.fillRect(px, py, pw, ph2); }
+  const r = ph.result, fr = (r && r.fr) || FRAME, kk = pw / fr.w;
+  if (opts.ghosts && ph.ghosts) {
+    c.save(); c.beginPath(); c.rect(px, py, pw, ph2); c.clip(); c.translate(px - fr.x * kk, py - fr.y * kk); c.scale(kk, kk);
+    ph.ghosts.list.forEach(g => drawPerson(g)); ph.ghosts.mine.forEach(g => drawPerson(g)); c.restore();
+  }
+  if (r && r.head && !r.out) {
+    const mx = px + (r.head.x - fr.x) * kk, my = py + (r.head.y - fr.y) * kk - 34;
+    poly([mx - 9, my - 6, mx + 9, my - 6, mx, my + 6]); fs('#ffc928', OUT, 1.5);
+    rrect(mx - 18, my - 34, 36, 26, 8); fs('#ffc928', OUT, 1.5); text('나', mx, my - 21, 18, '#3a2a20', 'center', '900');
+  }
+  if (r && r.busted) { c.save(); c.translate(0, -60); c.rotate(-0.22); rrect(-150, -48, 300, 96, 10); fs('rgba(255,255,255,0.15)', '#e63946', 7); text('들켰다!', 0, 0, 58, '#e63946', 'center', '900'); c.restore(); }
+  if (r) {
+    if (r.busted) { text(r.reason, 0, 266, 26, '#3a2a20', 'center', '900'); text(r.comfort || '이 장은 실패', 0, 304, 20, '#9a7b5f', 'center', '700'); }
+    else if (r.out) { text('사진에 안 들어갔어요', 0, 268, 26, '#3a2a20', 'center', '900'); text('0점', 0, 306, 20, '#9a7b5f', 'center', '700'); }
+    else {
+      text(`성공! 존재감 ${r.presence}%`, 0, 262, 30, '#3a2a20', 'center', '900');
+      text(`자연스러움 ${r.natural}% · ${r.score}점`, 0, 298, 22, r.natural < 100 ? '#c0392b' : '#2a9d8f', 'center', '700');
+      if (r.bonus && r.dress) text(`보너스 +${tune.bonusPoints} · 옷이 어울려요 +${r.dress}`, 0, 326, 18, '#2a9d8f', 'center', '900');
+      else if (r.bonus) text(`보너스 성공: ${r.bonus} +${tune.bonusPoints}`, 0, 326, 18, '#2a9d8f', 'center', '900');
+      else if (r.dress) text(`옷이 어울려요! ${(ph.dress || ['옷'])[0]} +${r.dress}`, 0, 326, 18, '#2a9d8f', 'center', '900');
+      else if (r.note) text(r.note, 0, 326, 18, '#9a7b5f', 'center', '700');
+    }
+  }
+  c.restore();
+}
+const GRADES = () => [[tune.gradeStar, '숨은 주인공', '다들 저 사람 누구냐고 물어봐요'], [tune.gradeExtra, '엑스트라', '어딘가 늘 찍혀 있는 사람'], [-1, '행인', '지나가다 찍힌 사람']];
+const gradeOf = t => GRADES().find(g => t >= g[0]);
+function bigButton(x, y, w, h, label, sub, act, style) { // style: 'main' | 'dark' | ''
+  const bg = style === 'main' ? '#ff8a3d' : style === 'dark' ? '#3a2a20' : '#fffdf8';
+  const fg = style ? '#fff' : '#3a2a20', sg = style === 'main' ? '#fff3e6' : style === 'dark' ? '#ffd9a8' : '#9a7b5f';
+  rrect(x, y, w, h, h / 2); fs(bg, '#3a2a20', 3);
+  if (sub) { text(label, x + w / 2, y + h * 0.4, 28, fg, 'center', '900'); text(sub, x + w / 2, y + h * 0.76, 18, sg, 'center', '700'); }
+  else text(label, x + w / 2, y + h / 2 + 1, 26, fg, 'center', '900');
+  ui.push({ x, y, w, h, act });
+}
+let titleDemo = null;
+
+// ---- Bragging and ranking (owner request 2026-12-15): a score card anyone can share, and Google Play leaderboards in the app.
+const bd = { on: false, boards: { daily: false, endless: false, trip: false } };
+const anyBoard = () => bd.on && (bd.boards.daily || bd.boards.endless || bd.boards.trip);
+function boardSubmit(key, score) { if (bd.on && bd.boards[key] && score > 0) Board.submit(key, score); }
+function submitBests() { // after sign-in: this phone's bests go up, so nothing played before signing in is lost
+  boardSubmit('endless', stats.endlessBest); boardSubmit('trip', album.best);
+  const today = Math.max(0, ...store.get('daily.' + dayKey(), []).map(r => r.score || 0)); boardSubmit('daily', today);
+}
+async function showRank(key) {
+  if (!cs.signedIn) { cs.signedIn = await Cloud.signIn(); if (!cs.signedIn) { toast('구글 플레이 게임즈에 로그인해야 순위를 볼 수 있어요'); return; } cloudSignedIn(); }
+  if (!(await Board.show(key))) toast('지금은 순위를 열 수 없어요');
+}
+function cardFacts(kind) { // the photo on the card and the line that brags
+  if (kind === 'daily') { const ph = state.ph; return { ph, line: `오늘의 사진 ${ph.result.score}점`, sub: ph.pl.name }; }
+  const good = state.photos.filter(p => p.result && !p.result.busted && !p.result.out);
+  const ph = good.sort((a, b) => b.result.score - a.result.score)[0] || state.photos[state.photos.length - 1];
+  if (kind === 'endless') return { ph, line: `무한 모드 ${state.n + 1}장 버팀`, sub: `총점 ${state.total}` };
+  return { ph, line: `여행 총점 ${state.total}점`, sub: gradeOf(state.total)[1] };
+}
+function makeCard(kind) { // a 720×1080 PNG: title, the best polaroid, the score
+  const cv = document.createElement('canvas'); cv.width = 720; cv.height = 1080;
+  const f = cardFacts(kind), old = ctx; ctx = cv.getContext('2d');
+  try {
+    ctx.fillStyle = '#ead9b6'; ctx.fillRect(0, 0, 720, 1080);
+    ctx.strokeStyle = 'rgba(150,120,80,0.15)'; ctx.lineWidth = 1; for (let y = 0; y < 1080; y += 6) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(720, y + 3); ctx.stroke(); }
+    text(TITLE, 360, 66, 56, '#3a2a20', 'center', '900'); text('몰래 한 컷 · 남의 사진에 끼어들기', 360, 116, 22, '#c0392b', 'center', '700');
+    if (f.ph) drawPolaroid(f.ph, 360, 500, 0.82, -0.03, { ghosts: kind === 'daily' });
+    rrect(80, 820, 560, 96, 22); fs('#ff8a3d', '#3a2a20', 3);
+    text(f.line, 360, 856, 36, '#fff', 'center', '900'); text(f.sub, 360, 896, 20, '#fff3e6', 'center', '700');
+    text('너도 몰래 끼어들 수 있어?', 360, 970, 28, '#3a2a20', 'center', '900');
+    text(ShareOut.isNative() ? 'Google Play · One Shot' : '링크를 눌러 바로 해 보기', 360, 1016, 20, '#7a6248', 'center', '700');
+  } finally { ctx = old; }
+  return { dataUrl: cv.toDataURL('image/png'), line: f.line };
+}
+async function brag(kind) {
+  const c = makeCard(kind), link = ShareOut.isNative() ? GAME_LINKS.android : GAME_LINKS.web;
+  const r = await ShareOut.card({ text: T(`One Shot ${T(c.line)}! 너도 끼어들 수 있어?`) + (link ? ' ' + link : ''), dataUrl: c.dataUrl });
+  if (r === 'saved+copied') toast('카드를 저장하고 링크를 복사했어요'); else if (r === 'saved') toast('카드를 저장했어요'); else if (r === 'failed') toast('지금은 공유할 수 없어요');
+  events.push({ type: 'brag', kind, result: r });
+}
+
+const scenes = {
+  figures: {
+    update(dt) { state.t += dt; },
+    draw() {
+      clear('#eadfc8'); ui = [];
+      text('등장인물', W / 2, 44, 34, '#3a2a20', 'center', '900');
+      const s0 = seed; seed = 7;
+      const list = [
+        ['나', playerFig({ pose: 'v' })],
+        ['생일자', person({ topKind: 'hanbok', top: '#ff9db5', bottomType: 'hanbok', bottom: '#6a5acd', hair: 'bun', acc: ['crown'], face: 'grin' })],
+        ['한복 관광객', person({ topKind: 'hanbok', top: '#8fd3c1', bottomType: 'hanbok', bottom: '#3f6fd8', hair: 'long', acc: ['flowerpin'] })],
+        ['관광객', person({ topKind: 'stripe', top: '#457b9d', bottom: '#2f3e5c', acc: ['cap', 'backpack'], capC: '#e63946', hair: 'short', pose: 'heart' })],
+        ['졸업생', person({ topKind: 'gown', top: '#1f2a4a', bottomType: 'gown', acc: ['mortar', 'stole', 'bouquet'], face: 'grin', pose: 'up' })],
+        ['학부모', person({ topKind: 'cardigan', top: '#c9a27e', bottomType: 'longskirt', bottom: '#5c6b73', hair: 'curly', hc: '#8b8b8b', acc: ['glasses'], pose: 'att' })],
+        ['피크닉 생일자', person({ topKind: 'tee', top: '#ff8fab', bottomType: 'shorts', bottom: '#f1faee', acc: ['partyhat'], pose: 'heart' })],
+        ['피크닉 친구', person({ topKind: 'tee', top: '#2a9d8f', bottomType: 'skirt', bottom: '#e9c46a', acc: ['sunglasses'], hair: 'pony', pose: 'up' })],
+        ['신부', person({ topKind: 'dress', bottomType: 'dress', hair: 'bun', acc: ['veil', 'tiara', 'bouquet'], face: 'closed', pose: 'att' })],
+        ['신랑', person({ topKind: 'suit', top: '#1b1b1f', bottom: '#1b1b1f', bottomType: 'suit', acc: ['bowtie'], hair: 'side', face: 'grin', pose: 'v' })],
+        ['하객', person({ topKind: 'suit', top: '#5c677d', bottom: '#2b2d42', bottomType: 'suit', acc: ['tie'], hair: 'bald', pose: 'att', tip: true })],
+        ['부장님', person({ topKind: 'shirt', top: '#f1f1f1', bottom: '#2b2d42', hair: 'bald', hc: '#4a4a4a', acc: ['glasses', 'tie'], tieC: '#9b2226', face: 'calm', pose: 'up' })],
+        ['승진한 과장', person({ topKind: 'shirt', top: '#cfe1f3', bottom: '#2b2d42', acc: ['tie', 'rosette'], tieC: '#1d3557', face: 'grin', hair: 'side', pose: 'v' })],
+        ['MT 회장', person({ topKind: 'hoodie', top: '#7b4fd6', bottom: '#2f3e5c', acc: ['cap', 'backpack'], capC: '#ffd166', pack: '#e76f51', face: 'grin', pose: 'v' })],
+        ['야구 팬', person({ topKind: 'stripe', top: '#1d4ed8', bottom: '#3d5a99', acc: ['cap'], capC: '#1d4ed8', pose: 'up' })],
+        ['칠순 할머니', person({ topKind: 'hanbok', top: '#f7e1a8', bottomType: 'hanbok', bottom: '#b23a48', hair: 'curly', hc: '#bdbdbd', acc: ['crown', 'glasses'], face: 'closed', pose: 'heart' })],
+        ['오늘의 유령', person({ topKind: 'hoodie', top: '#bcd4ff', bottom: '#9fb6e8', acc: ['beanie'], alpha: 0.45, pose: 'heart' })],
+      ];
+      seed = s0;
+      list.forEach(([name, p], i) => { const col = i % 5, row = Math.floor(i / 5); p.x = 80 + col * 140; p.y = 260 + row * 236; p.s = 0.95; p.breath = 0; drawPerson(p); text(name, p.x, p.y + 26, 18, '#3a2a20', 'center', '700'); });
+      ctx.save(); const ph = { cue: true, phase: 'live', t: 0, fingers: 2, look: null }; ctx.translate(600 - CAM.x, 1170 - CAM.y); drawCam(ph); ctx.restore();
+      text('사진사', 610, 1196, 18, '#3a2a20', 'center', '700');
+    },
+  },
+  title: {
+    update() {
+      if (pressed('Enter') || pressed('Space')) startTrip();
+      else if (pressed('KeyE')) startEndless();
+      else if (pressed('KeyT')) startDaily();
+      else if (pressed('KeyB')) openBook();
+      else if (pressed('KeyH')) openCloset();
+      else if (pressed('KeyL')) setLang(LANG === 'ko' ? 'en' : 'ko');
+      else if (pressed('KeyC') && (cs.on || Ads.privacyOptionsNeeded)) scene = 'cloud';
+    },
+    draw() {
+      const c = ctx; ui = [];
+      if (!titleDemo) { const s0 = seed; seed = 3; titleDemo = makeMembers(PLACES[0], 0, 0); seed = s0; }
+      drawBG(PLACES[0], 0);
+      const me = playerFig({ x: 620, y: 690, s: scaleAt(690), pose: 'v', face: 'grin' });
+      titleDemo.concat([me]).sort((a, b) => a.y - b.y).forEach(drawPerson);
+      c.save(); c.translate(360, 220); c.rotate(-0.03); rrect(-250, -90, 500, 180, 18); fs('#fffdf8', '#3a2a20', 4);
+      text(TITLE, 0, -24, 80, '#3a2a20', 'center', '900'); text('몰래 한 컷 · 남의 사진에 끼어들기', 0, 50, 26, '#c0392b', 'center', '700'); c.restore();
+      if (album.pages > 0 || stats.endlessBest > 0) { const s = `앨범 ${album.pages}쪽 · 여행 최고 ${album.best}점 · 무한 최고 ${stats.endlessBest}장`; const w = textW(s, 20, '700') + 30; rrect(360 - w / 2, 334, w, 36, 18); fs('rgba(255,253,248,0.92)', null); text(s, 360, 352, 20, '#3a2a20', 'center', '700'); }
+      c.fillStyle = 'rgba(255,248,236,0.97)'; c.fillRect(0, 712, W, 568);
+      text(CONTROLS, 360, 734, 18, '#7a6248', 'center', '700');
+      bigButton(110, 754, 500, 78, '여행 떠나기', 'Enter — 사진 5장 = 앨범 한 쪽', startTrip, 'main');
+      bigButton(110, 842, 500, 78, '무한 모드', 'E — 점점 빨라져요 · 목숨 3개', startEndless, 'dark');
+      const left = dailyLeft();
+      bigButton(110, 930, 500, 78, '오늘의 사진', left > 0 ? `T — 오늘 ${left}번 남음 · 모두가 같은 장면` : Ads.available() ? 'T — 광고 보고 1번 더' : '오늘은 다 찍었어요 · 내일 또 만나요', startDaily, '');
+      bigButton(110, 1018, 240, 60, '앨범 책', '', openBook, '');
+      bigButton(370, 1018, 240, 60, `꾸미기 ${cosOpenCount()}/${COSMETICS.length}`, '', openCloset, '');
+      const ms = todayMissions();
+      rrect(40, 1094, 640, 172, 18); fs('#fffdf8', '#d9c7ab', 2);
+      text(`오늘의 할 일 · 도장 ${stats.stamps}개${stats.streak > 1 ? ` · 연속 ${stats.streak}일` : ''}`, 64, 1120, 20, '#3a2a20', 'left', '900');
+      if (ms.stamped) { c.save(); c.translate(616, 1182); c.rotate(-0.2); circ(0, 0, 44); fs('rgba(230,57,70,0.12)', '#e63946', 4); text('참 잘했어요', 0, 2, 18, '#e63946', 'center', '900'); c.restore(); }
+      ms.list.forEach((m, i) => { const y = 1158 + i * 36, done = m.prog >= m.n; rrect(64, y - 12, 24, 24, 6); fs(done ? '#2a9d8f' : '#fff', '#9a7b5f', 2); if (done) { c.strokeStyle = '#fff'; c.lineWidth = 3; c.beginPath(); c.moveTo(69, y); c.lineTo(75, y + 6); c.lineTo(84, y - 6); c.stroke(); } text(missionText(m) + (m.n > 1 ? ` (${m.prog}/${m.n})` : ''), 100, y, 20, done ? '#9a7b5f' : '#3a2a20', 'left', '700'); });
+      rrect(598, 14, 48, 44, 10); fs('#fff', '#cbb79b', 2); ctx.fillStyle = '#3a2a20'; ctx.font = `900 20px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(LANG === 'ko' ? 'EN' : '한', 622, 37);
+      ui.push({ x: 598, y: 14, w: 48, h: 44, act: () => setLang(LANG === 'ko' ? 'en' : 'ko') });
+      if (anyBoard()) { rrect(462, 14, 70, 44, 10); fs('#fff', '#cbb79b', 2); text('순위', 497, 37, 20, '#3a2a20', 'center', '900'); ui.push({ id: 'rank', x: 462, y: 14, w: 70, h: 44, act: () => showRank('all') }); }
+      if (cs.on || Ads.privacyOptionsNeeded) { rrect(540, 14, 48, 44, 10); fs('#fff', '#cbb79b', 2); const cc = cs.signedIn ? '#8ecae6' : '#d9c7ab'; [[556, 40, 8], [566, 32, 10], [576, 40, 8]].forEach(([x, y, r]) => { circ(x, y, r); fs(cc, null); }); c.fillRect(556, 38, 20, 10); ui.push({ id: 'cloud', x: 540, y: 14, w: 48, h: 44, act: () => { scene = 'cloud'; } }); }
+      iconButtons(false);
+    },
+  },
+  cloudWait: { // the first seconds: the title waits for the cloud check, so a new phone never starts the tutorial first
+    update() {},
+    draw() { scenes.title.draw(); ui = []; ctx.fillStyle = 'rgba(255,248,236,0.75)'; ctx.fillRect(0, 712, W, 568); text('잠깐만요, 앨범을 찾고 있어요…', W / 2, 900, 26, '#7a6248', 'center', '900'); },
+  },
+  cloudAsk: {
+    update() {
+      if (!cs.confirm) { if (pressed('Enter') || pressed('Space')) cloudTake(); else if (pressed('Escape')) cs.confirm = true; }
+      else if (pressed('Enter')) cloudKeepPhone(); else if (pressed('Escape')) cs.confirm = false;
+    },
+    draw() {
+      scenes.title.draw(); ui = []; const c = ctx;
+      c.fillStyle = 'rgba(30,22,18,0.6)'; c.fillRect(0, 0, W, H);
+      rrect(60, 380, 600, 520, 26); fs('#fffdf8', '#3a2a20', 4);
+      if (!cs.confirm) {
+        text('구글 계정에 저장된 앨범이 있어요', W / 2, 450, 30, '#3a2a20', 'center', '900');
+        text(saveSummary(cs.offer), W / 2, 510, 24, '#c0392b', 'center', '900');
+        if (cs.offer.at) text(`${minutesAgo(cs.offer.at)} 저장`, W / 2, 550, 20, '#9a7b5f', 'center', '700');
+        if (hasLocalSave()) text(`이 폰: ${saveSummary(localSave())}`, W / 2, 594, 20, '#7a6248', 'center', '700');
+        bigButton(110, 640, 500, 90, '불러오기', 'Enter', cloudTake, 'main');
+        bigButton(110, 750, 500, 90, hasLocalSave() ? '이 기기 것으로 계속' : '처음부터 시작', 'Esc', () => { cs.confirm = true; }, '');
+      } else {
+        text('정말 이 기기 것으로 할까요?', W / 2, 450, 30, '#3a2a20', 'center', '900');
+        text('구글 계정의 앨범이 이 폰 것으로 바뀌어요.', W / 2, 510, 22, '#c0392b', 'center', '700');
+        text(saveSummary(cs.offer) + ' → 사라져요', W / 2, 550, 20, '#7a6248', 'center', '700');
+        bigButton(110, 640, 500, 90, '네, 이 기기 것으로', 'Enter', cloudKeepPhone, 'dark');
+        bigButton(110, 750, 500, 90, '돌아가기', 'Esc', () => { cs.confirm = false; }, '');
+      }
+    },
+  },
+  cloud: { // settings: Google cloud save (shown only in a build where it is on)
+    update() { if (pressed('Escape') || pressed('Enter')) scene = 'title'; },
+    draw() {
+      scenes.title.draw(); ui = []; const c = ctx;
+      c.fillStyle = 'rgba(30,22,18,0.6)'; c.fillRect(0, 0, W, H);
+      const pv = !!Ads.privacyOptionsNeeded;
+      rrect(60, 400, 600, pv ? 570 : 470, 26); fs('#fffdf8', '#3a2a20', 4);
+      text(cs.on ? '구글 클라우드 저장' : '설정', W / 2, 466, 32, '#3a2a20', 'center', '900');
+      if (!cs.on) text('광고 개인정보는 아래에서 바꿀 수 있어요', W / 2, 540, 22, '#7a6248', 'center', '700');
+      else if (!cs.signedIn) {
+        text('구글 계정에 앨범을 맡겨 두면', W / 2, 530, 22, '#7a6248', 'center', '700');
+        text('폰을 바꿔도 그대로 이어서 할 수 있어요', W / 2, 564, 22, '#7a6248', 'center', '700');
+        bigButton(110, 620, 500, 90, '로그인', 'Google Play 게임즈', cloudSignIn, 'main');
+      } else {
+        text('켜짐 · ' + (cs.lastUp ? `마지막 저장 ${minutesAgo(cs.lastUp)}` : '아직 저장 전'), W / 2, 540, 24, '#2a9d8f', 'center', '900');
+        text(saveSummary(localSave()), W / 2, 578, 20, '#7a6248', 'center', '700');
+        bigButton(110, 620, 500, 90, '지금 저장', '', cloudSaveNow, 'main');
+      }
+      if (pv) bigButton(110, 740, 500, 80, '광고 개인정보 설정', '', () => Ads.openPrivacyOptions(), '');
+      bigButton(110, pv ? 840 : 740, 500, 80, '닫기', 'Esc', () => { scene = 'title'; }, '');
+    },
+  },
+  play: {
+    update(dt) {
+      if (pressed('KeyP') || pressed('Escape')) { scene = 'pause'; return; }
+      state.t += dt; updatePhoto(dt);
+    },
+    draw() {
+      const ph = state.ph, c = ctx;
+      c.save();
+      if (ph.shake > 0) c.translate(Math.sin(ph.t * 70) * 9 * ph.shake, Math.cos(ph.t * 53) * 6 * ph.shake);
+      drawWorld(ph);
+      if (ph.capturePending) capture(ph);
+      drawFrameMarks();
+      drawGaze(ph);
+      drawCam(ph);
+      const p = ph.player;
+      if (ph.phase === 'live' || ph.phase === 'caught') {
+        const hy = headY(p) - 44 * p.s;
+        poly([p.x - 9, hy + 8, p.x + 9, hy + 8, p.x, hy + 20]); fs('#ffc928', OUT, 1.5);
+        rrect(p.x - 18, hy - 18, 36, 26, 8); fs('#ffc928', OUT, 1.5); text('나', p.x, hy - 5, 18, '#3a2a20', 'center', '900');
+        if (ph.susp > 0.02) { rrect(p.x - 30, hy - 44, 60, 14, 7); fs('#fff', OUT, 1.5); rrect(p.x - 28, hy - 42, 56 * clamp(ph.susp, 0, 1), 10, 5); fs(ph.susp > 0.6 ? '#e63946' : '#f4a261', null); }
+        else if (p.freezeFx > 0) { c.globalAlpha = clamp(p.freezeFx / 0.2, 0, 1); text('얼음!', p.x + 40, hy - 26, 20, '#1d7fbf', 'center', '900'); c.globalAlpha = 1; }
+      }
+      const pr = prot(ph);
+      if (pr && ph.coverT > 0 && ph.phase === 'live') { c.strokeStyle = '#e63946'; c.lineWidth = 4; circ(pr.x, headY(pr), 26 * pr.s); c.stroke(); }
+      if (ph.callout && ph.t - ph.callout.t < 1.6) { const m = ph.callout.m; bubble(clamp(m.x, 150, 570), headY(m) - 30 * m.s, ph.callout.text, 22, { tx: m.x, ty: headY(m) - 22 * m.s, age: ph.t - ph.callout.t }); }
+      if (ph.say && ph.t - ph.say.t < (ph.say.text.length > 6 ? 2.4 : 1.1)) {
+        const big = ph.say.text.length <= 4;
+        bubble(330, 968, ph.say.text, big ? 40 : 26, { tx: CAM.x + 44, ty: CAM.y - 170, age: ph.t - ph.say.t });
+      }
+      if (ph.banner > 0 && ph.phase === 'live') {
+        c.globalAlpha = clamp(ph.banner, 0, 1);
+        rrect(70, 128, 580, 74, 14); fs('rgba(58,42,32,0.86)', null);
+        text(`${state.mode === 'endless' ? state.n + 1 : ph.idx + 1}장 · ${ph.pl.name} — ${ph.pl.who}`, W / 2, 152, 24, '#fff', 'center', '900');
+        text(ph.pl.rule, W / 2, 182, 18, '#ffd9a8', 'center', '700');
+        c.globalAlpha = 1;
+      }
+      if (ph.speedUp > 0) { const k = easeOutBack(clamp((1.8 - ph.speedUp) / 0.3, 0, 1)); c.save(); c.translate(W / 2, 470); c.rotate(-0.08); c.scale(k, k); rrect(-230, -60, 460, 120, 20); fs('#ff8a3d', '#3a2a20', 5); text('속도 UP!', 0, 2, 64, '#fff', 'center', '900'); c.restore(); }
+      c.restore();
+      drawHUD(ph);
+      drawButtons(ph);
+      drawHint(ph);
+      if (ph.flashT > 0) { c.fillStyle = `rgba(255,255,255,${ph.flashT / 0.35 * 0.85})`; c.fillRect(0, 0, W, H); text('찰칵! 한 장 더~', W / 2, 480, 56, 'rgba(58,42,32,0.85)', 'center', '900'); }
+      if (ph.phase === 'flash') {
+        const a = ph.pt < 0.12 ? 1 : Math.max(0, 1 - (ph.pt - 0.12) / 0.25);
+        c.fillStyle = `rgba(255,255,255,${a})`; c.fillRect(0, 0, W, H);
+        text('찰칵!', W / 2, 480, 72, `rgba(58,42,32,${1 - a * 0.7})`, 'center', '900');
+      }
+      if (ph.phase === 'caught') {
+        c.fillStyle = 'rgba(192,57,43,0.25)'; c.fillRect(0, 100, W, 1000);
+        rrect(110, 420, 500, 120, 20); fs('#fff', '#e63946', 6);
+        text('들켰다!', W / 2, 462, 48, '#e63946', 'center', '900'); text(ph.result.reason, W / 2, 510, 22, '#3a2a20', 'center', '700');
+      }
+      if (ph.phase === 'polaroid') {
+        c.fillStyle = 'rgba(30,22,18,0.62)'; c.fillRect(0, 0, W, H);
+        const u = clamp(ph.pt / 0.45, 0, 1);
+        drawPolaroid(ph, W / 2, lerp(-420, 520, easeOutBack(u)), 1, -0.035 + (1 - u) * 0.2, { ghosts: state.mode === 'daily' });
+        if (state.mode === 'daily' && ph.ghosts) { rrect(60, 900, 600, 60, 30); fs('#fff8ec', null); text(ph.ghosts.tryN > 1 ? `오늘 ${ph.ghosts.tryN}번째 시도 · 오늘 최고 ${ph.ghosts.best}점` : '오늘 첫 시도예요', W / 2, 930, 24, '#3a2a20', 'center', '900'); }
+        if (ph.pt > 0.6) {
+          const last = state.mode === 'daily' ? '제목으로' : state.strikes >= state.maxStrikes ? '결과 보기' : state.mode === 'trip' && ph.idx >= 4 ? '앨범 보기' : '다음 장';
+          text(`탭 · Enter: ${last}`, W / 2, state.mode === 'daily' && !ph.result.busted ? 1120 : 1000, 26, '#fff', 'center', '900');
+        }
+        ui = [];
+        if (ph.pt > 0.6 && state.mode === 'daily' && !ph.result.busted) {
+          const rk = anyBoard() && bd.boards.daily, w = rk ? 240 : 400, x0 = rk ? 110 : 160;
+          bigButton(x0, 1000, w, 76, '자랑하기', '', () => brag('daily'), 'main');
+          if (rk) bigButton(370, 1000, 240, 76, '오늘 순위', '', () => { boardSubmit('daily', ph.result.score); showRank('daily'); }, '');
+        }
+      }
+    },
+  },
+  pause: {
+    update() { if (pressed('KeyP') || pressed('Escape') || tapped()) scene = 'play'; },
+    draw() { scenes.play.draw(); ctx.fillStyle = 'rgba(30,22,18,0.6)'; ctx.fillRect(0, 0, W, H); text('일시정지', W / 2, H / 2 - 20, 56, '#fff', 'center', '900'); text('P · 탭: 계속하기', W / 2, H / 2 + 44, 26, '#ffd9a8', 'center', '700'); ui = []; },
+  },
+  over: {
+    update() {
+      const canCont = !state.continued && Ads.available();
+      if ((pressed('Enter') || pressed('Space')) && canCont) contAd();
+      else if (pressed('KeyR') || ((pressed('Enter') || pressed('Space')) && !canCont)) toResults();
+    },
+    draw() {
+      const c = ctx;
+      scenes.play.draw(); ui = [];
+      c.fillStyle = 'rgba(30,22,18,0.7)'; c.fillRect(0, 0, W, H);
+      rrect(70, 360, 580, 470, 24); fs('#fffdf8', '#3a2a20', 4);
+      text(state.mode === 'endless' ? '무한 모드 끝' : '여행 끝', W / 2, 420, 48, '#3a2a20', 'center', '900');
+      text(state.mode === 'endless' ? `${state.n + 1}장까지 버텼어요` : `${state.maxStrikes}번 들켰어요`, W / 2, 474, 26, '#c0392b', 'center', '700');
+      const canCont = !state.continued && Ads.available();
+      if (canCont) bigButton(130, 530, 460, 100, '광고 보고 이어하기', 'Enter — 한 번만 · 보상형 광고', contAd, 'main');
+      bigButton(130, canCont ? 660 : 560, 460, 100, '결과 보기', canCont ? 'R' : 'Enter · R', toResults, canCont ? '' : 'main');
+    },
+  },
+  ad: {
+    update(dt) { const a = state.ad; a.t += dt; if (a.t >= tune.adStandIn && (pressed('Enter') || pressed('Space') || tapped())) a.done(true); },
+    draw() {
+      const a = state.ad, c = ctx; ui = [];
+      clear('#26221f');
+      rrect(80, 300, 560, 560, 30); fs('#3a3430', '#6b5f55', 3);
+      text('광고 자리', W / 2, 400, 52, '#fff', 'center', '900');
+      text(a.label, W / 2, 462, 22, '#ffd9a8', 'center', '700');
+      text('시제품: 실제 광고 대신 이 화면이 떠요', W / 2, 510, 20, '#cbb79b', 'center', '500');
+      const left = Math.max(0, Math.ceil(tune.adStandIn - a.t));
+      circ(W / 2, 650, 70); fs(null, '#6b5f55', 10);
+      c.beginPath(); c.arc(W / 2, 650, 70, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * clamp(a.t / tune.adStandIn, 0, 1)); c.strokeStyle = '#ff8a3d'; c.lineWidth = 10; c.stroke();
+      text(left > 0 ? String(left) : '끝', W / 2, 652, 48, '#fff', 'center', '900');
+      if (a.t >= tune.adStandIn) text('탭 · Enter: 닫기', W / 2, 800, 28, '#fff', 'center', '900');
+    },
+  },
+  results: {
+    update() {
+      if (!state.saved) saveAlbum();
+      if (pressed('Enter') || pressed('Space')) (state.mode === 'endless' ? startEndless : startTrip)();
+      else if (pressed('KeyT')) startDaily();
+      else if (pressed('KeyS')) brag(state.mode === 'endless' ? 'endless' : 'trip');
+      else if (pressed('Escape')) scene = 'title';
+    },
+    draw() {
+      const c = ctx; ui = [];
+      if (!state.saved) saveAlbum();
+      clear('#ead9b6');
+      c.strokeStyle = 'rgba(150,120,80,0.15)'; c.lineWidth = 1; for (let y = 0; y < H; y += 6) { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y + 3); c.stroke(); }
+      const thumb = (ph, x, y, r) => {
+        c.save(); c.translate(x, y); c.rotate(r);
+        rrect(-104, -150, 208, 300, 5); fs('#fffdf8', '#d8cfc0', 2);
+        if (ph && ph.img) c.drawImage(ph.img, -94, -140, 188, 250); else { c.fillStyle = '#e8e0d2'; c.fillRect(-94, -140, 188, 250); text('—', 0, -15, 30, '#b8a88e', 'center', '700'); }
+        const rs = ph && ph.result;
+        if (rs && rs.head && !rs.out && !rs.busted) { const k = 188 / rs.fr.w, mx = -94 + (rs.head.x - rs.fr.x) * k, my = -140 + (rs.head.y - rs.fr.y) * k - 14; poly([mx - 6, my - 6, mx + 6, my - 6, mx, my + 3]); fs('#ffc928', OUT, 1.2); }
+        if (rs && rs.busted) { c.save(); c.rotate(-0.25); rrect(-70, -40, 140, 50, 6); fs('rgba(255,255,255,0.6)', '#e63946', 4); text('들킴', 0, -15, 30, '#e63946', 'center', '900'); c.restore(); }
+        text(ph ? (rs.busted ? ph.place : `${rs.score}점`) : '', 0, 130, 22, '#3a2a20', 'center', '900');
+        c.fillStyle = 'rgba(255,240,200,0.7)'; c.fillRect(-30, -162, 60, 22);
+        c.restore();
+      };
+      const pos = [[130, 270, -0.06], [360, 255, 0.03], [590, 272, 0.07], [245, 590, 0.05], [475, 582, -0.04]];
+      if (state.mode === 'endless') {
+        text(`무한 모드 · ${state.n + 1}장`, W / 2, 64, 36, '#3a2a20', 'center', '900');
+        const lastFive = state.photos.slice(-5);
+        pos.forEach(([x, y, r], i) => thumb(lastFive[i], x, y, r));
+        text(`총점 ${state.total} · 최고 ${stats.endlessBest}장`, W / 2, 800, 34, '#3a2a20', 'center', '900');
+        rrect(160, 836, 400, 96, 20); fs('#3a2a20', null);
+        text(state.n + 1 >= stats.endlessBest ? '최고 기록!' : `속도 ${state.tier + 1}단계까지`, W / 2, 884, 40, '#fff', 'center', '900');
+        bigButton(130, 970, 460, 88, '한 번 더', 'Enter · 탭', startEndless, 'dark');
+      } else {
+        text(`여행 앨범 · ${album.pages}쪽`, W / 2, 64, 36, '#3a2a20', 'center', '900');
+        pos.forEach(([x, y, r], i) => thumb(state.photos[i], x, y, r));
+        const g = gradeOf(state.total);
+        text(`총점 ${state.total}`, W / 2, 800, 34, '#3a2a20', 'center', '900');
+        rrect(160, 836, 400, 96, 20); fs('#ff8a3d', '#3a2a20', 3);
+        text(g[1], W / 2, 874, 40, '#fff', 'center', '900'); text(g[2], W / 2, 912, 18, '#fff3e6', 'center', '700');
+        bigButton(130, 970, 460, 88, '다음 여행', 'Enter · 탭', startTrip, 'dark');
+      }
+      const rkKey = state.mode === 'endless' ? 'endless' : 'trip', rk = anyBoard() && bd.boards[rkKey];
+      if (rk) { bigButton(130, 1075, 146, 88, '오늘의 사진', '', startDaily, ''); bigButton(287, 1075, 146, 88, '자랑하기', '', () => brag(rkKey), 'main'); bigButton(444, 1075, 146, 88, '순위', '', () => showRank(rkKey), ''); }
+      else { bigButton(130, 1075, 220, 88, '오늘의 사진', 'T', startDaily, ''); bigButton(370, 1075, 220, 88, '자랑하기', 'S', () => brag(rkKey), 'main'); }
+      text('Esc: 제목으로', W / 2, 1210, 20, '#7a6248', 'center', '700');
+      ui.push({ x: 200, y: 1190, w: 320, h: 40, act: () => { scene = 'title'; } });
+    },
+  },
+  book: {
+    update() {
+      const pages = Math.max(1, Math.ceil(book.length / 9));
+      if (pressed('ArrowRight')) bookPage = Math.min(pages - 1, bookPage + 1);
+      if (pressed('ArrowLeft')) bookPage = Math.max(0, bookPage - 1);
+      if (pressed('Escape') || pressed('Enter') || pressed('KeyB')) scene = 'title';
+    },
+    draw() {
+      const c = ctx; ui = [];
+      clear('#efe3cc');
+      c.fillStyle = '#d9c3a0'; c.fillRect(352, 0, 16, H);
+      text(`추억 앨범 · ${book.length}장`, W / 2, 56, 34, '#3a2a20', 'center', '900');
+      if (!book.length) { text('들어간 사진이 여기에 모여요', W / 2, 560, 26, '#7a6248', 'center', '700'); text('성공한 사진만 붙어요', W / 2, 600, 20, '#9a7b5f', 'center', '700'); }
+      const pages = Math.max(1, Math.ceil(book.length / 9));
+      book.slice(bookPage * 9, bookPage * 9 + 9).forEach((b, i) => {
+        const k = bookPage * 9 + i; if (!bookImgs[k]) { const im = new Image(); im.src = b.img; bookImgs[k] = im; }
+        const col = i % 3, row = Math.floor(i / 3), x = 130 + col * 230, y = 250 + row * 330, r = ((k * 37) % 9 - 4) * 0.012;
+        c.save(); c.translate(x, y); c.rotate(r);
+        rrect(-92, -130, 184, 268, 5); fs('#fffdf8', '#d8cfc0', 2);
+        if (bookImgs[k].complete) c.drawImage(bookImgs[k], -82, -120, 164, 218);
+        text(b.place, 0, 116, 18, '#3a2a20', 'center', '900');
+        c.fillStyle = 'rgba(255,240,200,0.75)'; c.fillRect(-26, -142, 52, 20);
+        c.restore();
+      });
+      bigButton(40, 1196, 150, 64, '이전', '', () => { bookPage = Math.max(0, bookPage - 1); }, '');
+      bigButton(530, 1196, 150, 64, '다음', '', () => { bookPage = Math.min(pages - 1, bookPage + 1); }, '');
+      bigButton(240, 1196, 240, 64, '닫기', '', () => { scene = 'title'; }, 'dark');
+      text(`${bookPage + 1} / ${pages}`, W / 2, 1166, 20, '#7a6248', 'center', '700');
+      iconButtons(false);
+    },
+  },
+};
+function openBook() { bookPage = 0; book = store.get('book', []); bookImgs = []; scene = 'book'; }
+// The closet: five tabs, every piece shown on you; locked ones say how to open them.
+let closetTab = 0;
+function openCloset() { closetTab = 0; checkUnlocks(); scene = 'closet'; }
+function equip(it) { if (!cosOpen(it)) { toast(needText(it) + ' 하면 열려요'); return; } stats.equip = Object.assign({}, DEFAULT_EQUIP, stats.equip, { [it.slot]: it.id }); saveStats(); sfxPose(); buzz(8); }
+scenes.closet = {
+  update() {
+    if (pressed('ArrowRight')) closetTab = (closetTab + 1) % SLOTS.length;
+    if (pressed('ArrowLeft')) closetTab = (closetTab + SLOTS.length - 1) % SLOTS.length;
+    if (pressed('Escape') || pressed('Enter') || pressed('KeyH')) scene = 'title';
+  },
+  draw() {
+    const c = ctx; ui = [];
+    clear('#f3e6cf');
+    c.fillStyle = '#e9d6b4'; c.fillRect(0, 100, W, 380);
+    text(`꾸미기 · ${cosOpenCount()}/${COSMETICS.length}`, W / 2, 56, 34, '#3a2a20', 'center', '900');
+    ell(360, 446, 90, 16); fs('rgba(60,40,20,0.15)', null);
+    drawPerson(playerFig({ x: 360, y: 446, s: 2.2, pose: 'v', face: 'grin', breath: gameTime }));
+    SLOTS.forEach(([slot, name], i) => {
+      const x = 20 + i * 138, y = 496, on = i === closetTab;
+      rrect(x, y, 128, 56, 16); fs(on ? '#ff8a3d' : '#fffdf8', '#3a2a20', on ? 3 : 2);
+      text(name, x + 64, y + 29, 24, on ? '#fff' : '#3a2a20', 'center', '900');
+      ui.push({ x, y, w: 128, h: 56, act: () => { closetTab = i; } });
+    });
+    const slot = SLOTS[closetTab][0], eq = Object.assign({}, DEFAULT_EQUIP, stats.equip);
+    const items = COSMETICS.filter(it => it.slot === slot), nc = items.length > 16 ? 5 : 4, cw = (680 - (nc - 1) * 10) / nc;
+    items.forEach((it, i) => {
+      const col = i % nc, row = Math.floor(i / nc), x = 20 + col * (cw + 10), y = 570 + row * 152, w = cw, h = 142;
+      const open = cosOpen(it), on = eq[slot] === it.id;
+      rrect(x, y, w, h, 14); fs(open ? '#fffdf8' : '#e4d8c4', on ? '#ff8a3d' : '#d9c7ab', on ? 4 : 2);
+      const fig = playerFig({ x: x + w / 2, y: y + 96, s: 0.62, pose: 'att', face: 'grin' });
+      const l = Object.assign({}, it.look);
+      if (l.acc) { const keep = fig.acc.filter(a => !COSMETICS.some(o => o.slot === slot && (o.look.acc || []).includes(a))); fig.acc = keep.concat(l.acc); delete l.acc; }
+      Object.assign(fig, l); if (!open) fig.alpha = 0.35;
+      drawPerson(fig);
+      text(it.name, x + w / 2, y + 116, 17, '#3a2a20', 'center', '900');
+      const th = themesOf(it.id); if (open && th.length) { const tl = th.slice(0, 2).join('·'), tw = textW(tl, 13, '900') + 12; rrect(x + 6, y + 6, tw, 22, 11); fs('rgba(255,138,61,0.9)', null); text(tl, x + 6 + tw / 2, y + 17, 13, '#fff', 'center', '900'); }
+      if (!open) { rrect(x + w / 2 - 12, y + 26, 24, 20, 4); fs('#9a7b5f', null); c.strokeStyle = '#9a7b5f'; c.lineWidth = 3; c.beginPath(); c.arc(x + w / 2, y + 26, 8, Math.PI, 0); c.stroke(); text(needText(it), x + w / 2, y + 133, 14, '#7a6248', 'center', '700'); }
+      ui.push({ x, y, w, h, act: () => equip(it) });
+    });
+    bigButton(230, 1196, 260, 64, '다 입었어요', '', () => { scene = 'title'; }, 'dark');
+    iconButtons(false);
+  },
+};
+function contAd() {
+  Ads.rewarded('continue', ok => {
+    if (!ok) { scene = 'over'; return; }
+    state.continued = true; state.strikes = state.maxStrikes - 1; Ads.lastInterstitial = gameTime; // just watched one: no interstitial soon after
+    if (state.mode === 'endless') { state.n++; nextEndless(); scene = 'play'; }
+    else if (state.idx >= 4) scene = 'results'; else { startPhoto(state.order[state.idx + 1], state.idx + 1); scene = 'play'; }
+  });
+}
+function maybeInterstitial(placement, next) { if ((stats.plays || 0) <= tune.adFreePlays) { next(); return; } Ads.interstitial(placement, gameTime, next); } // new players see no interstitial at all
+function toResults() { maybeInterstitial(state.mode === 'endless' ? 'game_over' : 'trip_end', () => { scene = 'results'; }); }
+function saveAlbum() {
+  state.saved = true;
+  if (state.mode === 'endless') { stats.endlessBest = Math.max(stats.endlessBest, state.n + 1); saveStats(); checkUnlocks(); state.gained = `${state.n + 1}장`; boardSubmit('endless', state.n + 1); return; }
+  const done = state.photos.length >= 5 && state.strikes < state.maxStrikes;
+  album.pages++; album.best = Math.max(album.best, state.total);
+  if (done) { const before = placesOpen(); album.tripLevel++; const now = PLACES.slice(before, placesOpen()); if (now.length) toast('새 장소: ' + now.map(p => p.name).join(' · ')); }
+  store.set('album', album); checkUnlocks();
+  state.gained = gradeOf(state.total)[1];
+  boardSubmit('trip', state.total);
+}
+
+// ---- Loop: fixed step, frame time clamped ---------------------------------------------
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  gameTime += STEP;
+  if (!adWaiting()) scenes[scene].update(STEP); // the scene holds still while an ad loads
+  hit.clear(); ptr.tap = false;
+  musicStep(STEP);
+  for (let i = toasts.length - 1; i >= 0; i--) if ((toasts[i].t += STEP) > 2.8) toasts.splice(i, 1);
+}
+let last, acc = 0, ALPHA = 1;
+function tick() {
+  const now = clock.now();
+  acc += Math.min(now - last, 0.25); last = now;
+  while (acc >= STEP) { step(); acc -= STEP; }
+  ALPHA = acc / STEP;
+  drawFrame();
+}
+const adWaiting = () => Ads.busy && scene !== 'ad'; // the browser's stand-in screen is a scene of its own and takes taps
+function drawFrame() {
+  ctx.save(); scenes[scene].draw(); ctx.restore();
+  if (adWaiting()) { ui = []; ctx.fillStyle = 'rgba(30,22,18,0.55)'; ctx.fillRect(0, 0, W, H); text('광고 불러오는 중…', W / 2, H / 2, 30, '#fff', 'center', '900'); }
+  toasts.forEach((o, i) => { const a = clamp(Math.min(o.t / 0.15, (2.8 - o.t) / 0.4), 0, 1); ctx.globalAlpha = a; const w = textW(o.s, 22, '900') + 40, y = 120 + i * 56; rrect(W / 2 - w / 2, y, w, 46, 23); fs('#3a2a20', '#ffc928', 3); text(o.s, W / 2, y + 23, 22, '#fff', 'center', '900'); ctx.globalAlpha = 1; });
+}
+function frame() { tick(); requestAnimationFrame(frame); }
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+// ---- What a check can read and drive (?manual=1 stops the loop; players never see it) ----
+window.game = {
+  get scene() { return scene; },
+  get state() { return state; },
+  press(code) { hit.add(code); },
+  hold(code, on) { on ? down.add(code) : down.delete(code); },
+  get events() { return events; },
+  step(n = 1, draw = true, alpha = 1) {
+    for (let i = 0; i < n; i++) step();
+    if (draw) { ALPHA = alpha; drawFrame(); }
+  },
+};
+
+reset();
+setLang(LANG);
+scene = params.get('scene') || 'title';
+if (!SIM) Board.status().then(r => { Object.assign(bd, r); if (bd.on) Cloud.status().then(st => { if (st.signedIn) submitBests(); }); });
+if (SIM) cs.ready = true; else if (scene === 'title') { scene = 'cloudWait'; cloudBoot(); } else cloudBoot();
+if (scene === 'play') startTrip();
+last = clock.now();
+if (SIM) { const s = document.createElement('script'); s.src = 'tools/sim.js'; document.body.appendChild(s); drawFrame(); }
+else if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+</body>
+</html>
